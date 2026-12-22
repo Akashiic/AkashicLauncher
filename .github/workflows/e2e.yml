@@ -92,25 +92,6 @@ jobs:
       - name: Interface vazia (o teste não precisa dela)
         run: mkdir -p dist && echo '<!doctype html>' > dist/index.html
 
-      # ThePatcher beta.53 (correção NeoStates x DragonAPI sem o Angelica), ainda fora do pack publicado;
-      # o NeoStates continua o do pack (0.1.0-alpha.10)
-      - name: ThePatcher da branch de correção
-        if: matrix.compat == '1'
-        uses: actions/checkout@v5
-        with:
-          repository: Akashiic/AkashicThePatcher
-          ref: claude/neostates-dragonapi-water-pass
-          path: thepatcher
-          sparse-checkout: releases/v1.1.0-beta.53-NeoStatesDragonApiWaterPass
-          sparse-checkout-cone-mode: true
-
-      - name: Usa o ThePatcher beta.53 no lugar do do pack
-        if: matrix.compat == '1'
-        run: |
-          jar="$PWD/thepatcher/releases/v1.1.0-beta.53-NeoStatesDragonApiWaterPass/!Akashic-ThePatcher-1.1.0-beta.53-NeoStatesDragonApiWaterPass.jar"
-          echo "17ab2facd1e35ef1871987731e6ca4bbf9a0b68237d3d29dd0a23e18084905e3  $jar" | sha256sum -c
-          echo "FORBIDDEN_E2E_REPLACE_MOD=!Akashic-ThePatcher-=$jar" >> "$GITHUB_ENV"
-
       - name: JOGAR com OpenGL 3.1
         working-directory: src-tauri
         env:
