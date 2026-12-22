@@ -12,6 +12,9 @@ export function setupDesktop() {
   if (!bridge.isDesktop) return
   const win = getCurrentWindow()
 
+  // arquivo solto fora da área de skin: sem isto o WebView abriria o arquivo no lugar do launcher
+  for (const type of ['dragover', 'drop'] as const) window.addEventListener(type, (e) => e.preventDefault())
+
   window.addEventListener('mousedown', (e) => {
     if (e.button !== 0 || e.detail > 1) return
     const el = e.target as Element | null

@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from 'framer-motion'
 import { AlertTriangle, CheckCircle2, ChevronDown, Coffee, Feather, FolderSearch, Pencil, RotateCcw, Scale, ShieldCheck, XOctagon, Zap } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useSettings, type JvmPreset } from '@/store/settings'
 import { JVM_PRESETS, RECOMMENDED_PRESET, describeFlags, flagWarnings } from '@/lib/jvm'
 import { JAVA_RUNTIME, javaLabel } from '@/lib/java'
@@ -32,7 +32,20 @@ export function PerformanceTab() {
   const flags = describeFlags(s.jvmArgs)
   const warnings = flagWarnings(s.jvmArgs)
   const v = ramVerdict(s.memoryGb)
-  const systemRam = 16
+  // RAM de verdade do PC (null = navegador ou o sistema não informou)
+  const [systemRam, setSystemRam] = useState<number | null>(null)
+  useEffect(() => {
+    let alive = true
+    bridge
+      .systemRamGb()
+      .then((gb) => alive && setSystemRam(gb))
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [])
+  // o Windows e os outros programas precisam de uns 2 GB
+  const tooMuch = systemRam !== null && s.memoryGb > Math.max(2, systemRam - 2)
 
   // app desktop: confere de verdade (SHA-1) os arquivos do Minecraft e do Forge
   const checkRuntime = () => {
@@ -50,7 +63,7 @@ export function PerformanceTab() {
 
   return (
     <div className="space-y-4">
-      <Section title="Alocação de Memória RAM" desc={`Quanta memória o Minecraft pode usar. Seu PC tem ${systemRam} GB.`}>
+      <Section title="Alocação de Memória RAM" desc={`Quanta memória o Minecraft pode usar.${systemRam ? ` Seu PC tem ${systemRam} GB.` : ''}`}>
         <div className="flex items-end justify-between">
           <div className="font-display text-[52px] tabular-nums text-accent-strong">
             <AnimatePresence mode="popLayout" initial={false}>
@@ -86,6 +99,14 @@ export function PerformanceTab() {
             <span>{v.text}</span>
           </motion.div>
         </AnimatePresence>
+        {tooMuch && (
+          <div className="mt-2 flex items-start gap-2.5 rounded-xl border border-danger/40 bg-danger/10 px-3.5 py-2.5 text-xs leading-relaxed text-danger-text">
+            <AlertTriangle size={15} className="mt-px shrink-0" />
+            <span>
+              Demais para este PC: com {s.memoryGb} GB para o jogo sobra pouco para o Windows, e tudo pode travar. Use até {Math.max(2, systemRam! - 2)} GB.
+            </span>
+          </div>
+        )}
         <div className="mt-3 flex gap-2">
           {[4, 6, 8].map((gb) => (
             <button

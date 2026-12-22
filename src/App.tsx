@@ -74,10 +74,13 @@ export default function App() {
   // app desktop: a versão instalada de verdade (pasta do jogo) manda sobre a salva
   useEffect(() => {
     if (!hydrated || !bridge.game) return
-    void bridge.game.installed().then((tag) => {
-      const v = tag ? (parseTag(tag)?.version ?? null) : null
-      if (useSettings.getState().settings.modpackVersion !== v) useSettings.getState().update({ modpackVersion: v })
-    })
+    bridge.game
+      .installed()
+      .then((tag) => {
+        const v = tag ? (parseTag(tag)?.version ?? null) : null
+        if (useSettings.getState().settings.modpackVersion !== v) useSettings.getState().update({ modpackVersion: v })
+      })
+      .catch((e) => console.warn('[modpack] não deu para ler a versão instalada:', e))
   }, [hydrated])
 
   // versão instalada mudou: recalcula o que a próxima atualização vai baixar

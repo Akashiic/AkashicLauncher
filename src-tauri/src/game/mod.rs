@@ -35,6 +35,34 @@ pub struct GameState {
     pub kill: Mutex<Option<oneshot::Sender<()>>>,
 }
 
+impl GameState {
+    /// Registra como fechar o processo recém-aberto. Se o jogador pediu para fechar
+    /// enquanto o Java iniciava, fecha já.
+    fn arm(&self, tx: oneshot::Sender<()>) {
+        let mut kill = self.kill.lock().unwrap();
+        if self.cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(());
+        } else {
+            *kill = Some(tx);
+        }
+    }
+
+    /// Fecha o jogo; se ele ainda está sendo preparado, cancela a abertura.
+    /// `false` = não havia nada aberto nem abrindo.
+    pub fn stop(&self) -> bool {
+        // com a trava na mão, o processo não consegue nascer entre as duas checagens
+        let mut kill = self.kill.lock().unwrap();
+        match kill.take() {
+            Some(tx) => tx.send(()).is_ok(),
+            None if self.busy.load(Ordering::Relaxed) => {
+                self.cancel.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Pastas do launcher (Windows: %APPDATA%\.forbiddenseries\...).
 pub struct Paths {
     /// bibliotecas, assets e versões do Minecraft (compartilhados)
@@ -61,7 +89,7 @@ pub fn migrate_data<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
     let _ = std::fs::create_dir_all(&new);
-    for name in ["settings.json", "minecraft", "instances", "runtime", "cache"] {
+    for name in ["settings.json", "accounts.dat", "minecraft", "instances", "runtime", "cache"] {
         let (from, to) = (old.join(name), new.join(name));
         if from.exists() && !to.exists() {
             if let Err(e) = std::fs::rename(&from, &to) {
@@ -100,6 +128,9 @@ pub struct PlayRequest {
     /// false = não verifica nem repara o modpack ao jogar (para testes com mods trocados à mão)
     #[serde(default = "yes")]
     verify_pack: bool,
+    /// janela do jogo: 1080p | 720p | fullscreen | borderless
+    #[serde(default)]
+    resolution: String,
 }
 
 fn yes() -> bool {
@@ -110,14 +141,15 @@ fn log<R: Runtime>(app: &AppHandle<R>, s: impl AsRef<str>) {
     let _ = app.emit("launch:logs", vec![format!("[Launcher] {}", s.as_ref())]);
 }
 
-struct Busy<'a>(&'a AtomicBool);
+pub struct Busy<'a>(&'a AtomicBool);
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
     }
 }
 
-fn begin<'a>(state: &'a GameState) -> Result<Busy<'a>, String> {
+/// Reserva o launcher para uma operação (jogar, verificar, atualizar). Solta ao sair do escopo.
+pub fn begin<'a>(state: &'a GameState) -> Result<Busy<'a>, String> {
     if state.running.load(Ordering::Relaxed) {
         return Err("O jogo já está aberto.".into());
     }
@@ -126,6 +158,14 @@ fn begin<'a>(state: &'a GameState) -> Result<Busy<'a>, String> {
     }
     state.cancel.store(false, Ordering::Relaxed);
     Ok(Busy(&state.busy))
+}
+
+/// Impede mexer nos arquivos com o jogo aberto por uma sessão anterior do launcher.
+fn no_leftover_game<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    match paths(app) {
+        Ok(p) if launch::still_running(&p.instance) => Err("O Minecraft ainda está aberto (iniciado antes de o launcher ser reaberto). Feche o jogo e tente de novo.".into()),
+        _ => Ok(()),
+    }
 }
 
 fn report<R: Runtime>(app: &AppHandle<R>, e: anyhow::Error) -> String {
@@ -142,6 +182,7 @@ fn report<R: Runtime>(app: &AppHandle<R>, e: anyhow::Error) -> String {
 #[tauri::command]
 pub async fn game_play(app: AppHandle, state: State<'_, GameState>, req: PlayRequest) -> Result<(), String> {
     let _busy = begin(&state)?;
+    no_leftover_game(&app)?;
     let progress = Arc::new(Progress::default());
     let ticker = Ticker::start(app.clone(), progress.clone());
     play(&app, &state, req, progress, ticker).await.map_err(|e| report(&app, e))
@@ -207,10 +248,11 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
 
     // 3) Modpack: instala na 1ª vez, atualiza só o que mudou, repara o que sumiu
     let mut phase = "verifying";
+    // desfaz uma troca interrompida (PC desligou no meio) antes de olhar para os arquivos
+    modpack::recover(&p.instance);
     // verificação desligada: abre com os arquivos como estão (só instala se ainda não houver pack)
     let skip = if req.verify_pack { None } else { modpack::installed(&p.instance) };
     if let Some(state) = &skip {
-        modpack::recover(&p.instance);
         log(app, format!(
             "Verificação do modpack desligada: abrindo {} com os arquivos como estão na pasta (nada é reparado nem atualizado).",
             state.tag
@@ -255,7 +297,7 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
             .await;
             if let Err(e) = result {
                 // queda de rede com uma versão já instalada: avisa e joga com ela
-                let offline = !net::is_cancelled(&e) && e.chain().any(|c| c.is::<reqwest::Error>());
+                let offline = !net::is_cancelled(&e) && net::is_network(&e);
                 match modpack::installed(&p.instance).filter(|_| offline) {
                     Some(state) => {
                         log(app, format!("Não foi possível atualizar agora ({e:#}). Jogando com {}.", state.tag));
@@ -273,7 +315,6 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
         None => match modpack::installed(&p.instance) {
             // sem conexão com o GitHub: joga com o que está instalado
             Some(state) => {
-                modpack::recover(&p.instance);
                 let broken = modpack::damaged(&p.instance, &state, false);
                 if !broken.is_empty() {
                     log(app, format!("Atenção: {} arquivo(s) do modpack faltando; conecte-se para restaurar.", broken.len()));
@@ -339,6 +380,11 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
     let (list, dir) = (vanilla.natives.clone(), natives.clone());
     tokio::task::spawn_blocking(move || launch::extract_natives(&list, &dir)).await??;
     std::fs::create_dir_all(&p.instance)?;
+    let monitor = app
+        .get_webview_window("main")
+        .and_then(|w| w.current_monitor().ok().flatten().or_else(|| w.primary_monitor().ok().flatten()))
+        .map(|m| (m.size().width, m.size().height))
+        .filter(|(w, h)| *w > 0 && *h > 0);
     let cmd = launch::command_line(&launch::Spec {
         java: &java,
         instance: &p.instance,
@@ -350,9 +396,12 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
         access_token: access_token.as_deref(),
         memory_gb: req.memory_gb,
         jvm_args: &req.jvm_args,
+        window: launch::Window::from_setting(&req.resolution, monitor),
     });
     log(app, format!("Perfil: {} ({})", req.account.username, req.account.kind));
     log(app, launch::redact(&cmd));
+    // último momento em que o CANCELAR ainda evita abrir o jogo
+    net.check()?;
     state.running.store(true, Ordering::Relaxed);
     let header = vec![
         format!("[Launcher] {}", build_label()),
@@ -380,10 +429,7 @@ pub fn game_cancel(state: State<'_, GameState>) {
 /// Fecha o jogo (menu da bandeja / botão na interface).
 #[tauri::command]
 pub fn game_stop(state: State<'_, GameState>) -> bool {
-    match state.kill.lock().unwrap().take() {
-        Some(tx) => tx.send(()).is_ok(),
-        None => false,
-    }
+    state.stop()
 }
 
 /// Versão do modpack instalada de fato na pasta do jogo (ex.: "TEOF-5.3").
@@ -396,7 +442,11 @@ pub fn game_installed(app: AppHandle) -> Option<String> {
 /// Calcula o que uma atualização vai baixar (só lê o índice do .zip remoto).
 /// A interface mostra o tamanho exato antes do jogador clicar em ATUALIZAR.
 #[tauri::command]
-pub async fn game_update_plan(app: AppHandle, pack: modpack::PackInfo) -> Result<modpack::Summary, String> {
+pub async fn game_update_plan(app: AppHandle, state: State<'_, GameState>, pack: modpack::PackInfo) -> Result<modpack::Summary, String> {
+    // no meio de uma atualização os arquivos estão mudando: a conta sairia errada
+    if state.busy.load(Ordering::Relaxed) {
+        return Err("Já existe uma operação em andamento.".into());
+    }
     let p = paths(&app).map_err(|e| e.to_string())?;
     let net = Net::new(Arc::new(AtomicBool::new(false))).map_err(|e| e.to_string())?;
     modpack::plan(&net, &p.instance, &pack, false).await.map(|plan| plan.summary).map_err(|e| format!("{e:#}"))
@@ -407,12 +457,15 @@ pub async fn game_update_plan(app: AppHandle, pack: modpack::PackInfo) -> Result
 pub struct VerifyResult {
     checked: usize,
     repaired: usize,
+    /// arquivos do modpack com problema que não deu para restaurar agora (sem o release)
+    damaged: usize,
 }
 
 /// Confere o SHA-1 de todos os arquivos do Minecraft e do Forge e baixa de novo os corrompidos.
 #[tauri::command]
 pub async fn game_verify(app: AppHandle, state: State<'_, GameState>, pack: Option<modpack::PackInfo>) -> Result<VerifyResult, String> {
     let _busy = begin(&state)?;
+    no_leftover_game(&app)?;
     let progress = Arc::new(Progress::default());
     let _ticker = Ticker::start(app.clone(), progress.clone());
     async {
@@ -420,28 +473,67 @@ pub async fn game_verify(app: AppHandle, state: State<'_, GameState>, pack: Opti
         let net = Net::new(state.cancel.clone())?;
         progress.stage("verifying", "Minecraft 1.7.10");
         let vanilla = minecraft::plan(&net, &progress, &p.mc).await?;
-        let mut jobs = vanilla.jobs;
-        let forge = forge::plan(&net, &progress, &p.mc, &p.instance).await?;
-        jobs.extend(forge.jobs);
-        let mut checked = jobs.len();
-        let mut repaired = net.ensure_all(jobs, &progress, true, 8).await?;
+        let mut checked = vanilla.jobs.len();
+        let mut repaired = net.ensure_all(vanilla.jobs, &progress, true, 8).await?;
+        let mut damaged = 0;
         // arquivos do modpack: CRC-32 de cada um (exceto configs, que o jogador pode editar)
-        if let (Some(pack), Some(installed)) = (&pack, modpack::installed(&p.instance)) {
-            if installed.tag == pack.tag {
-                progress.stage("verifying", &format!("Modpack {}", pack.tag));
-                checked += installed.entries.len();
-                let plan = modpack::plan(&net, &p.instance, pack, true).await?;
-                if plan.mode == modpack::Mode::Repair {
-                    repaired += plan.summary.repaired;
-                    modpack::apply(&net, &progress, &p.instance, &p.cache, pack, plan).await?;
+        modpack::recover(&p.instance);
+        if let Some(installed) = modpack::installed(&p.instance) {
+            progress.stage("verifying", &format!("Modpack {}", installed.tag));
+            checked += installed.entries.len();
+            match pack.as_ref().filter(|pack| pack.tag == installed.tag) {
+                Some(pack) => {
+                    let plan = modpack::plan(&net, &p.instance, pack, true).await?;
+                    if plan.mode != modpack::Mode::None {
+                        let whole = installed.entries.len().max(1);
+                        let summary = modpack::apply(&net, &progress, &p.instance, &p.cache, pack, plan).await?;
+                        repaired += if summary.mode == modpack::Mode::Full { whole } else { summary.added + summary.changed + summary.repaired };
+                    }
+                }
+                // sem o release desta versão (offline): pelo menos avisa o que está errado
+                None => {
+                    let dir = p.instance.clone();
+                    damaged = tokio::task::spawn_blocking(move || modpack::damaged(&dir, &installed, true).len()).await?;
                 }
             }
         }
-        log(&app, format!("Integridade: {checked} arquivos conferidos, {repaired} corrigidos."));
-        Ok(VerifyResult { checked, repaired })
+        // o Forge vem dentro do modpack: só depois de ele estar inteiro
+        progress.stage("verifying", "Forge 1.7.10");
+        let forge = forge::plan(&net, &progress, &p.mc, &p.instance).await?;
+        checked += forge.jobs.len();
+        repaired += net.ensure_all(forge.jobs, &progress, true, 8).await?;
+        log(&app, format!("Integridade: {checked} arquivos conferidos, {repaired} corrigidos{}.", if damaged > 0 { format!(", {damaged} ainda com problema") } else { String::new() }));
+        Ok(VerifyResult { checked, repaired, damaged })
     }
     .await
     .map_err(|e| report(&app, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fechar_enquanto_o_java_abre_nao_deixa_o_jogo_escapar() {
+        let state = GameState::default();
+        assert!(!state.stop(), "nada aberto");
+        let _busy = begin(&state).unwrap();
+        // fechou antes de existir um processo: o processo que nascer é fechado na hora
+        assert!(state.stop());
+        let (tx, mut rx) = oneshot::channel();
+        state.arm(tx);
+        assert!(rx.try_recv().is_ok());
+        assert!(state.kill.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn uma_operacao_por_vez() {
+        let state = GameState::default();
+        let busy = begin(&state).unwrap();
+        assert!(begin(&state).is_err());
+        drop(busy);
+        assert!(begin(&state).is_ok());
+    }
 }
 
 /// Teste de ponta a ponta: o mesmo fluxo do botão JOGAR, com o release TEOF real.
@@ -472,6 +564,7 @@ mod e2e {
             gpu_preference: String::new(),
             compat_gpu: std::env::var("FORBIDDEN_E2E_COMPAT").is_ok_and(|v| v == "1"),
             verify_pack: true,
+            resolution: String::new(),
         };
         let state = handle.state::<GameState>();
         let progress = Arc::new(Progress::default());

@@ -161,12 +161,21 @@ async fn ensure(client: &reqwest::Client, ep: &Endpoints, vault: &Vault, client_
         return Ok((saved, None));
     }
     let tokens = oauth::refresh(client, ep, client_id, &saved.refresh_token).await?;
+    let store = |s: Session| match vault.renew(uuid, s) {
+        Ok(true) => Ok(()),
+        // saiu da conta enquanto renovava
+        Ok(false) => Err(Failure::relogin()),
+        Err(e) => Err(Failure::other(format!("não deu para salvar a sessão: {e:#}"))),
+    };
+    // a Microsoft já trocou o refresh token: guarda antes das próximas etapas, que podem
+    // falhar (Xbox fora do ar) e fariam o jogador perder a sessão
+    store(Session { refresh_token: tokens.refresh_token.clone(), ..saved })?;
     let (fresh, profile) = chain(client, ep, tokens, &|_| {}).await?;
     if vault::key(&profile.id) != vault::key(uuid) {
         // a conta da Microsoft agora aponta para outro perfil: melhor entrar de novo
         return Err(Failure::relogin());
     }
-    vault.put(uuid, fresh.clone()).map_err(|e| Failure::other(format!("não deu para salvar a sessão: {e:#}")))?;
+    store(fresh.clone())?;
     Ok((fresh, Some(profile)))
 }
 
@@ -194,7 +203,7 @@ pub fn auth_configured() -> bool {
 pub async fn auth_login(app: AppHandle, state: State<'_, AuthState>) -> Result<MsProfile, Failure> {
     let client_id = client_id().ok_or_else(Failure::not_configured)?;
     let _one = state.lock.try_lock().map_err(|_| Failure::new("busy", "Já existe um login em andamento."))?;
-    let (tx, cancelled) = oneshot::channel();
+    let (tx, mut cancelled) = oneshot::channel();
     *state.cancel.lock().unwrap() = Some(tx);
 
     let ep = Endpoints::live();
@@ -215,14 +224,22 @@ pub async fn auth_login(app: AppHandle, state: State<'_, AuthState>) -> Result<M
     }
     let code = tokio::select! {
         r = lb.wait(&st, Duration::from_secs(10 * 60)) => r?,
-        _ = cancelled => return Err(Failure::new("cancelled", "Login cancelado.")),
+        _ = &mut cancelled => return Err(Failure::new("cancelled", "Login cancelado.")),
     };
     drop(lb);
     bring_to_front(&app);
 
-    let tokens = oauth::exchange_code(&client, &ep, &client_id, &code, &redirect, &pkce.verifier).await?;
-    let (session, profile) = chain(&client, &ep, tokens, &step).await?;
-    let skin = skin_data_url(&client, &profile).await;
+    let finish = async {
+        let tokens = oauth::exchange_code(&client, &ep, &client_id, &code, &redirect, &pkce.verifier).await?;
+        let (session, profile) = chain(&client, &ep, tokens, &step).await?;
+        let skin = skin_data_url(&client, &profile).await;
+        Ok::<_, Failure>((session, profile, skin))
+    };
+    // CANCELAR continua valendo depois que o navegador volta
+    let (session, profile, skin) = tokio::select! {
+        r = finish => r?,
+        _ = &mut cancelled => return Err(Failure::new("cancelled", "Login cancelado.")),
+    };
     vault_of(&app)?.put(&profile.id, session).map_err(|e| Failure::other(format!("não deu para salvar a sessão: {e:#}")))?;
     step(5);
     Ok(MsProfile { username: profile.name, uuid: hyphenate(&profile.id), skin })
@@ -448,6 +465,21 @@ mod tests {
         assert_eq!(err.code, "relogin");
         // conta que nunca entrou também pede login
         assert_eq!(ensure(&http().unwrap(), &m.endpoints(), &vault, "APP", "outra").await.unwrap_err().code, "relogin");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_token_trocado_sobrevive_a_uma_falha_do_xbox() {
+        // a Microsoft responde, o Xbox está fora do ar
+        let routes = happy("http://x/skin.png", "R2").into_iter().filter(|r| r.0 == "/ms/token").collect();
+        let m = Mock::start(routes).await;
+        let (vault, dir) = temp_vault("xbox-fora");
+        vault.put("abc", Session { refresh_token: "R1".into(), mc_token: "T".into(), mc_expires_at: 0, username: "x".into() }).unwrap();
+        assert!(ensure(&http().unwrap(), &m.endpoints(), &vault, "APP", "abc").await.is_err());
+        assert_eq!(vault.get("abc").unwrap().refresh_token, "R2");
+        // resposta sem refresh token novo: o atual continua valendo
+        m.set(vec![json("/ms/token", 200, r#"{"access_token":"A"}"#)]);
+        assert_eq!(oauth::refresh(&http().unwrap(), &m.endpoints(), "APP", "R2").await.unwrap().refresh_token, "R2");
         let _ = std::fs::remove_dir_all(dir);
     }
 

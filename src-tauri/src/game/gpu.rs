@@ -5,7 +5,7 @@
 //! (HKCU\Software\Microsoft\DirectX\UserGpuPreferences), só para o Java do jogo:
 //! é o mesmo que Configurações → Sistema → Tela → Gráficos.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -93,9 +93,14 @@ pub fn classify(name: &str) -> (&'static str, Option<&'static str>, u32, bool) {
     }
     if has(&n, &["amd", "radeon", "ati "]) {
         // "AMD Radeon(TM) Graphics" / "Vega 8" = integrada dos Ryzen
-        let integrated = has(&n, &["radeon(tm) graphics", "radeon graphics", "vega"]) && !has(&n, &["rx "]);
+        // e também "Radeon 780M Graphics", "Radeon R7 Graphics" (as dedicadas não terminam em "Graphics")
+        let integrated = (n.trim_end().ends_with("graphics") || has(&n, &["radeon graphics", "vega"])) && !has(&n, &["rx ", "pro "]);
         let s = if integrated {
-            40
+            if has(&n, &["780m", "680m", "880m", "890m"]) {
+                60
+            } else {
+                40
+            }
         } else if has(&n, &["rx 7", "rx 6"]) {
             95
         } else if has(&n, &["rx "]) {
@@ -134,19 +139,28 @@ pub fn classify(name: &str) -> (&'static str, Option<&'static str>, u32, bool) {
     ("unknown", None, 20, true)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
 struct Wmi {
     name: Option<String>,
-    #[serde(rename = "AdapterRAM")]
     adapter_ram: Option<u64>,
     driver_version: Option<String>,
     driver_date: Option<String>,
 }
 
+impl Wmi {
+    /// Campo a campo: um valor estranho numa placa não some com a lista inteira.
+    fn from_json(v: &serde_json::Value) -> Self {
+        let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+        Self { name: text("Name"), adapter_ram: v.get("AdapterRAM").and_then(|x| x.as_u64()), driver_version: text("DriverVersion"), driver_date: text("DriverDate") }
+    }
+}
+
 /// Monta o relatório a partir do JSON do PowerShell (objeto ou lista).
 pub fn report_from_json(json: &str) -> Report {
-    let list: Vec<Wmi> = serde_json::from_str::<Vec<Wmi>>(json).or_else(|_| serde_json::from_str::<Wmi>(json).map(|w| vec![w])).unwrap_or_default();
+    let list: Vec<Wmi> = match serde_json::from_str::<serde_json::Value>(json.trim().trim_start_matches('\u{feff}')) {
+        Ok(serde_json::Value::Array(a)) => a.iter().map(Wmi::from_json).collect(),
+        Ok(v @ serde_json::Value::Object(_)) => vec![Wmi::from_json(&v)],
+        _ => Vec::new(),
+    };
     let gpus = list
         .into_iter()
         .filter_map(|w| {
@@ -163,7 +177,7 @@ pub fn report_from_json(json: &str) -> Report {
                 vendor: vendor.map(Into::into),
                 vram_mb: w.adapter_ram.filter(|&b| b > 0).map(|b| b / 1_048_576),
                 driver_version: w.driver_version.filter(|s| !s.is_empty()),
-                driver_date: w.driver_date.filter(|s| s.len() >= 10).map(|s| s[..10].to_string()),
+                driver_date: w.driver_date.and_then(|s| s.get(..10).map(str::to_string)),
                 score,
                 opengl33,
                 name,
@@ -221,7 +235,8 @@ fn hidden(cmd: &mut std::process::Command) -> &mut std::process::Command {
 pub fn detect() -> Report {
     #[cfg(windows)]
     {
-        let script = "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,DriverVersion,@{n='DriverDate';e={if($_.DriverDate){$_.DriverDate.ToString('yyyy-MM-dd')}}} | ConvertTo-Json -Compress";
+        // sem UTF-8 explícito, "Vídeo Básico" chega com os acentos trocados e não é reconhecido
+        let script = "try{[Console]::OutputEncoding=[Text.Encoding]::UTF8}catch{}; Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,DriverVersion,@{n='DriverDate';e={if($_.DriverDate){$_.DriverDate.ToString('yyyy-MM-dd')}}} | ConvertTo-Json -Compress";
         let out = hidden(std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script])).output();
         if let Ok(o) = out {
             return report_from_json(&String::from_utf8_lossy(&o.stdout));
@@ -278,6 +293,9 @@ mod tests {
         assert_eq!(classify("NVIDIA GeForce MX150").0, "dedicated");
         assert_eq!(classify("AMD Radeon(TM) Graphics").0, "integrated");
         assert_eq!(classify("AMD Radeon RX 580 Series").0, "dedicated");
+        assert_eq!(classify("AMD Radeon 780M Graphics").0, "integrated");
+        assert_eq!(classify("AMD Radeon(TM) R7 Graphics").0, "integrated");
+        assert_eq!(classify("AMD Radeon RX 6600M").0, "dedicated");
         assert_eq!(classify("Microsoft Basic Display Adapter").0, "basic");
         assert!(!classify("Intel(R) HD Graphics 3000").3, "HD 3000 não tem OpenGL 3.3");
         assert!(classify("Intel(R) HD Graphics 4600").3);
@@ -324,5 +342,8 @@ mod tests {
         assert_eq!(basic.recommended, None);
         assert!(basic.reason.contains("sem driver"));
         assert!(report_from_json("").gpus.is_empty());
+        // um campo inesperado não esconde as outras placas
+        let odd = report_from_json(r#"[{"Name":"AMD Radeon RX 6600","AdapterRAM":-1},{"Name":null},{"Name":"Intel(R) UHD Graphics 730","DriverDate":"é"}]"#);
+        assert_eq!(odd.gpus.len(), 2);
     }
 }

@@ -231,7 +231,7 @@ pub async fn plan(net: &Net, prog: &Progress, root: &Path) -> Result<Vanilla> {
         if !seen.insert(obj.hash.clone()) {
             continue;
         }
-        let sub = &obj.hash[..2];
+        let Some(sub) = obj.hash.get(..2) else { continue };
         jobs.push(Job {
             urls: vec![format!("{RESOURCES}{sub}/{}", obj.hash)],
             path: assets.join("objects").join(sub).join(&obj.hash),

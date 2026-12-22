@@ -146,7 +146,7 @@ aberração cromática, vinheta e granulado).
 
 ## Persistência
 
-- **App desktop:** `settings.json` em `%APPDATA%\.forbiddenseries\` (Linux: `~/.local/share/.forbiddenseries/`), escrita atômica em Rust, debounce de 350 ms. Dados de versões antigas (pasta com o nome do identificador do app) são movidos para lá na primeira abertura.
+- **App desktop:** `settings.json` em `%APPDATA%\.forbiddenseries\` (Linux: `~/.local/share/.forbiddenseries/`), escrita atômica em Rust, debounce de 350 ms; a versão anterior fica em `settings.json.bak` e volta sozinha se o arquivo corromper. Dados de versões antigas (pasta com o nome do identificador do app) são movidos para lá na primeira abertura.
 - **Navegador:** `localStorage["akashic.settings.v1"]`.
 
 Arquivos antigos ou corrompidos são mesclados com os padrões, sem quebrar o app.

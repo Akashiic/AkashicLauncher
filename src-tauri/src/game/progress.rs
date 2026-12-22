@@ -138,6 +138,10 @@ impl Ticker {
             let mut speed = 0.0f64;
             while !flag.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(120)).await;
+                // parado durante a espera: um retrato atrasado traria a fase antiga de volta
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
                 let mut snap = progress.snapshot();
                 let now = Instant::now();
                 let dt = now.duration_since(last_t).as_secs_f64().max(0.001);

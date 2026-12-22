@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { compareVersions, describeUpdate, fetchModpackReleases, formatMB, packRef, type ModpackRelease } from '@/lib/modpack'
+import { compareVersions, describeUpdate, fetchModpackReleases, formatMB, latestInstallable, packRef, type ModpackRelease } from '@/lib/modpack'
 import { useSettings } from '@/store/settings'
 import { bridge, type UpdateSummary } from '@/lib/bridge'
 import { toast } from '@/store/toasts'
@@ -20,6 +20,9 @@ interface ModpackStore {
   check(): Promise<void>
   refreshPlan(): Promise<void>
 }
+
+/** Consulta em andamento: quem pedir outra ao mesmo tempo espera por ela. */
+let inFlight: Promise<void> | null = null
 
 /** Versões do modpack (releases TEOF- do GitHub). */
 export const useModpack = create<ModpackStore>((set, get) => ({
@@ -42,6 +45,8 @@ export const useModpack = create<ModpackStore>((set, get) => ({
     }
     try {
       const plan = await game.plan(ref)
+      // enquanto calculava saiu outra versão: o plano dela vem em seguida
+      if (get().latest?.tag !== ref.tag) return
       set({ plan })
       // avisa uma vez por versão nova
       let notified: string | null = null
@@ -63,16 +68,20 @@ export const useModpack = create<ModpackStore>((set, get) => ({
       set({ plan: null }) // sem o plano, a interface mostra o tamanho do .zip
     }
   },
-  async check() {
-    if (get().status === 'checking') return
-    set({ status: 'checking', error: null })
-    try {
-      const r = await fetchModpackReleases()
-      set({ status: 'ready', releases: r.releases, latest: r.releases[0] ?? null, fromCache: r.fromCache, lastChecked: r.fetchedAt })
-      void get().refreshPlan()
-    } catch (e) {
-      set({ status: 'error', error: (e as Error).message })
-    }
+  check() {
+    inFlight ??= (async () => {
+      set({ status: 'checking', error: null })
+      try {
+        const r = await fetchModpackReleases()
+        set({ status: 'ready', releases: r.releases, latest: latestInstallable(r.releases), fromCache: r.fromCache, lastChecked: r.fetchedAt })
+        void get().refreshPlan()
+      } catch (e) {
+        set({ status: 'error', error: (e as Error).message })
+      } finally {
+        inFlight = null
+      }
+    })()
+    return inFlight
   },
 }))
 

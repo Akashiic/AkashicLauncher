@@ -7,9 +7,11 @@
 mod auth;
 mod frame;
 mod game;
+mod store;
+mod system;
 mod updater;
 
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::Mutex};
 
 use tauri::{
     image::Image,
@@ -46,23 +48,22 @@ fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
 // Configurações (JSON local na pasta de dados do app)
 // ---------------------------------------------------------------------------
 
+/// Uma gravação por vez: duas juntas disputariam o mesmo arquivo temporário.
+static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+
+/// `None` = ainda não há configurações salvas. Erro = existem, mas não deu para ler
+/// agora: a interface não pode gravar por cima (apagaria os perfis).
 #[tauri::command]
-fn settings_load(app: AppHandle) -> Option<serde_json::Value> {
-    let raw = fs::read_to_string(settings_file(&app).ok()?).ok()?;
-    serde_json::from_str(&raw).ok()
+fn settings_load(app: AppHandle) -> Result<Option<serde_json::Value>, String> {
+    let _one = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    store::load(&settings_file(&app)?)
 }
 
 #[tauri::command]
 fn settings_save(app: AppHandle, data: serde_json::Value) -> Result<String, String> {
+    let _one = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let file = settings_file(&app)?;
-    if let Some(dir) = file.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let json = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
-    // escrita atômica: grava ao lado e troca (rename substitui o arquivo antigo)
-    let tmp = file.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &file).map_err(|e| e.to_string())?;
+    store::save(&file, &data)?;
     Ok(file.display().to_string())
 }
 
@@ -86,7 +87,7 @@ fn open_game_dir(app: AppHandle) -> Result<String, String> {
     Ok(path)
 }
 
-/// Links externos: só HTTPS do GitHub (página de releases do modpack).
+/// Links externos: só HTTPS e só dos sites que o launcher usa (lista abaixo).
 #[tauri::command]
 fn open_external(app: AppHandle, url: String) -> Result<(), String> {
     let u = url::Url::parse(&url).map_err(|e| e.to_string())?;
@@ -143,15 +144,8 @@ fn create_tray(app: &AppHandle) -> tauri::Result<Tray> {
             "open" => show_launcher(app),
             "stop-game" => {
                 // fecha o processo do jogo direto (a interface recebe `game:exit`)
-                let state = app.state::<game::GameState>();
-                let tx = state.kill.lock().unwrap().take();
-                match tx {
-                    Some(tx) => {
-                        let _ = tx.send(());
-                    }
-                    None => {
-                        let _ = app.emit("tray:stop-game", ());
-                    }
+                if !app.state::<game::GameState>().stop() {
+                    let _ = app.emit("tray:stop-game", ());
                 }
             }
             "quit" => app.exit(0),
@@ -201,6 +195,7 @@ pub fn run() {
             open_game_dir,
             open_external,
             set_game_running,
+            system::system_info,
             game::game_play,
             game::game_cancel,
             game::game_stop,

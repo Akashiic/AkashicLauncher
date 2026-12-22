@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use super::forge::Forge;
@@ -38,6 +38,33 @@ pub struct Spec<'a> {
     pub access_token: Option<&'a str>,
     pub memory_gb: u32,
     pub jvm_args: &'a [String],
+    pub window: Window,
+}
+
+/// Como a janela do jogo abre (Configurações → Jogo → Resolução).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Window {
+    /// o Minecraft decide (854×480)
+    #[default]
+    Default,
+    Size(u32, u32),
+    Fullscreen,
+    /// sem moldura, do tamanho do monitor
+    Borderless(u32, u32),
+}
+
+impl Window {
+    /// Escolha do jogador → janela, sem passar do tamanho do monitor.
+    pub fn from_setting(setting: &str, monitor: Option<(u32, u32)>) -> Self {
+        let fit = |w: u32, h: u32| monitor.map_or(Self::Size(w, h), |(mw, mh)| Self::Size(w.min(mw), h.min(mh)));
+        match setting {
+            "1080p" => fit(1920, 1080),
+            "720p" => fit(1280, 720),
+            "fullscreen" => Self::Fullscreen,
+            "borderless" => monitor.map_or(Self::Fullscreen, |(w, h)| Self::Borderless(w, h)),
+            _ => Self::Default,
+        }
+    }
 }
 
 /// Extrai os nativos (LWJGL, OpenAL, JInput) para a pasta da instância.
@@ -49,15 +76,16 @@ pub fn extract_natives(natives: &[(PathBuf, Vec<String>)], dir: &Path) -> Result
         let mut zip = zip::ZipArchive::new(std::fs::File::open(jar).with_context(|| format!("abrindo {}", jar.display()))?)?;
         for i in 0..zip.len() {
             let mut e = zip.by_index(i)?;
-            let name = e.name().to_string();
-            if !e.is_file() || exclude.iter().any(|x| name.starts_with(x.as_str())) || name.contains("..") {
+            // caminho absoluto ou com ".." nunca sai da pasta de nativos
+            let Some(name) = e.enclosed_name() else { continue };
+            if !e.is_file() || exclude.iter().any(|x| e.name().starts_with(x.as_str())) {
                 continue;
             }
             let target = dir.join(&name);
             if let Some(p) = target.parent() {
                 std::fs::create_dir_all(p)?;
             }
-            let mut buf = Vec::with_capacity(e.size() as usize);
+            let mut buf = Vec::new();
             e.read_to_end(&mut buf)?;
             std::fs::write(&target, buf)?;
         }
@@ -89,7 +117,11 @@ pub fn command_line(s: &Spec) -> Vec<String> {
     if !has_flag(s.jvm_args, "-Xmx") {
         args.push(format!("-Xmx{}G", s.memory_gb.max(1)));
     }
-    args.extend(s.jvm_args.iter().cloned());
+    // um argumento vazio (espaço sobrando no campo) seria lido como nome da classe
+    args.extend(s.jvm_args.iter().map(|a| a.trim()).filter(|a| !a.is_empty()).map(str::to_string));
+    if matches!(s.window, Window::Borderless(..)) {
+        args.push("-Dorg.lwjgl.opengl.Window.undecorated=true".into());
+    }
     if cfg!(windows) {
         // truque do launcher oficial: drivers Intel antigos tratam o processo como "minecraft.exe"
         args.push("-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump".into());
@@ -138,6 +170,12 @@ pub fn command_line(s: &Spec) -> Vec<String> {
         };
         args.push(v);
     }
+    match s.window {
+        Window::Default => {}
+        Window::Size(w, h) | Window::Borderless(w, h) => args.extend(["--width".into(), w.to_string(), "--height".into(), h.to_string()]),
+        // o FML 1.7.10 lê os argumentos em pares: sem um valor, o próximo se perderia
+        Window::Fullscreen => args.extend(["--fullscreen".into(), "true".into()]),
+    }
     let mut out = vec![s.java.to_string_lossy().into_owned()];
     out.extend(args);
     out
@@ -162,19 +200,34 @@ pub fn redact(cmd: &[String]) -> String {
 #[serde(rename_all = "camelCase")]
 struct ExitInfo {
     code: Option<i32>,
+    /// fechado pelo launcher (botão ou bandeja): não é um crash, seja qual for o código
+    stopped: bool,
     crash_report: Option<String>,
     /// problema reconhecido no relatório/log, com o que o jogador pode fazer
     diagnosis: Option<super::crash::Diagnosis>,
 }
 
 /// Lê o relatório de crash (ou o fim do log do jogo) e tenta reconhecer o problema.
-fn diagnose_exit(instance: &Path, crash_report: Option<&str>) -> Option<super::crash::Diagnosis> {
+fn diagnose_exit(instance: &Path, crash_report: Option<&str>, since: SystemTime) -> Option<super::crash::Diagnosis> {
     let text = match crash_report.and_then(|p| std::fs::read_to_string(p).ok()) {
         Some(t) => t,
         None => {
-            let log = std::fs::read(instance.join("logs").join("fml-client-latest.log")).or_else(|_| std::fs::read(instance.join("logs").join("latest.log"))).ok()?;
-            // só o fim: o erro que fechou o jogo está lá
-            String::from_utf8_lossy(&log[log.len().saturating_sub(256 * 1024)..]).into_owned()
+            // só logs desta sessão: se o Java nem abriu, os do Forge são da vez anterior
+            // e apontariam um problema antigo (o do launcher tem o erro do próprio Java)
+            let fresh = |name: &str| {
+                let path = instance.join("logs").join(name);
+                let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+                (modified >= since).then(|| std::fs::read(&path).ok()).flatten()
+            };
+            let mut text = String::new();
+            for name in ["fml-client-latest.log", "launcher-latest.log"] {
+                if let Some(log) = fresh(name) {
+                    // só o fim: o erro que fechou o jogo está lá
+                    text.push_str(&String::from_utf8_lossy(&log[log.len().saturating_sub(256 * 1024)..]));
+                    text.push('\n');
+                }
+            }
+            text
         }
     };
     super::crash::diagnose(&text, super::crash::detect_gpus)
@@ -184,7 +237,7 @@ fn newest_crash_report(instance: &Path, since: SystemTime) -> Option<String> {
     let dir = instance.join("crash-reports");
     let mut best: Option<(SystemTime, PathBuf)> = None;
     for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let m = e.metadata().ok()?.modified().ok()?;
+        let Some(m) = e.metadata().ok().and_then(|m| m.modified().ok()) else { continue };
         if m >= since && best.as_ref().is_none_or(|(t, _)| m > *t) {
             best = Some((m, e.path()));
         }
@@ -255,6 +308,28 @@ impl XmlLog {
     }
 }
 
+/// Lê a saída do jogo linha a linha. O Java do Windows escreve acentos na página de
+/// código do sistema: bytes que não são UTF-8 são convertidos, e nunca param a leitura
+/// (sem leitor, o jogo travaria ao encher o pipe).
+async fn read_lines(pipe: impl AsyncRead + Unpin, mut each: impl FnMut(String) -> bool) {
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        let line = String::from_utf8(std::mem::take(&mut buf)).unwrap_or_else(|e| e.as_bytes().iter().map(|&b| b as char).collect());
+        if !each(line) {
+            return;
+        }
+    }
+}
+
 /// Marcos do log do Forge → progresso da fase "abrindo o portal".
 fn milestone(line: &str) -> Option<f64> {
     let marks: [(&str, f64); 6] = [
@@ -268,6 +343,23 @@ fn milestone(line: &str) -> Option<f64> {
     marks.iter().find(|(m, _)| line.contains(m)).map(|(_, f)| *f)
 }
 
+fn running_file(instance: &Path) -> PathBuf {
+    instance.join(".forbidden").join("running")
+}
+
+/// O Minecraft aberto por uma sessão anterior do launcher ainda está rodando?
+/// Trocar mods com ele aberto quebraria a instalação (e o mundo em uso).
+pub fn still_running(instance: &Path) -> bool {
+    let file = running_file(instance);
+    let Ok(text) = std::fs::read_to_string(&file) else { return false };
+    let (pid, exe) = text.split_once('\n').unwrap_or((&text, ""));
+    let alive = pid.trim().parse().is_ok_and(|pid| crate::system::is_process(pid, Path::new(exe)));
+    if !alive {
+        let _ = std::fs::remove_file(&file);
+    }
+    alive
+}
+
 /// Inicia o jogo e acompanha até ele fechar (em segundo plano).
 pub async fn spawn<R: Runtime>(app: &AppHandle<R>, cmd: Vec<String>, instance: PathBuf, progress: std::sync::Arc<Progress>, ticker: Ticker, header: Vec<String>) -> Result<()> {
     let mut c = tokio::process::Command::new(&cmd[0]);
@@ -277,22 +369,24 @@ pub async fn spawn<R: Runtime>(app: &AppHandle<R>, cmd: Vec<String>, instance: P
         // javaw sem janela de console
         c.creation_flags(0x0800_0000);
     }
+    // o relógio dos arquivos pode ter resolução menor que a do sistema
+    let started_at = SystemTime::now() - Duration::from_secs(2);
     let mut child = c.spawn().context("não foi possível iniciar o Java")?;
-    let started_at = SystemTime::now();
+    // se o launcher for fechado com o jogo aberto, o próximo reconhece o processo
+    let mark = running_file(&instance);
+    if let Some(pid) = child.id() {
+        let _ = std::fs::create_dir_all(mark.parent().unwrap_or(&instance));
+        let _ = std::fs::write(&mark, format!("{pid}\n{}", cmd[0]));
+    }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)]
+    for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn AsyncRead + Unpin + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn AsyncRead + Unpin + Send>)]
         .into_iter()
         .flatten()
     {
         let tx = tx.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(pipe).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
-                if tx.send(l).is_err() {
-                    break;
-                }
-            }
+            read_lines(pipe, |l| tx.send(l).is_ok()).await;
         });
     }
     drop(tx);
@@ -301,7 +395,7 @@ pub async fn spawn<R: Runtime>(app: &AppHandle<R>, cmd: Vec<String>, instance: P
     let log_app = app.clone();
     let log_path = instance.join("logs").join("launcher-latest.log");
     let window_app = app.clone();
-    tokio::spawn(async move {
+    let logs = tokio::spawn(async move {
         let _ = tokio::fs::create_dir_all(log_path.parent().unwrap()).await;
         let mut file = tokio::fs::File::create(&log_path).await.ok();
         // cabeçalho: qual build do launcher e qual modpack (ajuda a diagnosticar pelo log)
@@ -361,29 +455,35 @@ pub async fn spawn<R: Runtime>(app: &AppHandle<R>, cmd: Vec<String>, instance: P
 
     // espera o processo (ou o pedido de fechar)
     let (kill_tx, kill_rx) = oneshot::channel::<()>();
-    *app.state::<GameState>().kill.lock().unwrap() = Some(kill_tx);
+    app.state::<GameState>().arm(kill_tx);
     let exit_app = app.clone();
     tokio::spawn(async move {
+        let mut stopped = false;
         let status = tokio::select! {
             s = child.wait() => s.ok(),
-            _ = kill_rx => {
+            Ok(()) = kill_rx => {
+                stopped = true;
                 let _ = child.kill().await;
                 child.wait().await.ok()
             }
         };
+        let _ = std::fs::remove_file(&mark);
         let state = exit_app.state::<GameState>();
         state.kill.lock().unwrap().take();
         state.running.store(false, std::sync::atomic::Ordering::Relaxed);
+        // as últimas linhas chegam antes do aviso de que fechou (e entram no diagnóstico)
+        let _ = tokio::time::timeout(Duration::from_secs(3), logs).await;
         let code = status.and_then(|s| s.code());
-        let failed = code.is_some_and(|c| c != 0);
+        // sem código = encerrado pelo sistema (falta de memória, sinal)
+        let failed = !stopped && code != Some(0);
         let crash_report = if failed { newest_crash_report(&instance, started_at) } else { None };
         let diagnosis = if failed {
             let (dir, report) = (instance.clone(), crash_report.clone());
-            tokio::task::spawn_blocking(move || diagnose_exit(&dir, report.as_deref())).await.ok().flatten()
+            tokio::task::spawn_blocking(move || diagnose_exit(&dir, report.as_deref(), started_at)).await.ok().flatten()
         } else {
             None
         };
-        let _ = exit_app.emit("game:exit", ExitInfo { code, crash_report, diagnosis });
+        let _ = exit_app.emit("game:exit", ExitInfo { code, stopped, crash_report, diagnosis });
     });
     Ok(())
 }
@@ -414,6 +514,45 @@ mod tests {
         assert_eq!(out[3], "\tat a.b(c.java:1)");
         assert_eq!(out[4], "linha comum");
         assert!(milestone(&out[0]).is_some());
+    }
+
+    #[tokio::test]
+    async fn acento_fora_do_utf8_nao_para_a_leitura_do_log() {
+        // "Usuário" como o Java do Windows escreve (página de código 1252)
+        let raw = b"C:\\Users\\Usu\xe1rio\r\nj\xc3\xa1 em UTF-8\n\nfim";
+        let mut out = Vec::new();
+        read_lines(&raw[..], |l| {
+            out.push(l);
+            true
+        })
+        .await;
+        assert_eq!(out, vec!["C:\\Users\\Usuário", "já em UTF-8", "", "fim"]);
+    }
+
+    #[test]
+    fn resolucao_respeita_o_monitor() {
+        assert_eq!(Window::from_setting("1080p", None), Window::Size(1920, 1080));
+        assert_eq!(Window::from_setting("1080p", Some((1366, 768))), Window::Size(1366, 768));
+        assert_eq!(Window::from_setting("borderless", Some((2560, 1440))), Window::Borderless(2560, 1440));
+        assert_eq!(Window::from_setting("borderless", None), Window::Fullscreen);
+        assert_eq!(Window::from_setting("", Some((1, 1))), Window::Default);
+    }
+
+    #[test]
+    fn log_de_outra_sessao_nao_vira_diagnostico() {
+        let dir = std::env::temp_dir().join(format!("forbidden-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(dir.join("logs/fml-client-latest.log"), "java.lang.OutOfMemoryError: Java heap space").unwrap();
+        let now = SystemTime::now();
+        assert_eq!(diagnose_exit(&dir, None, now - Duration::from_secs(60)).unwrap().kind, "memory");
+        assert!(diagnose_exit(&dir, None, now + Duration::from_secs(60)).is_none());
+        // o arquivo do jogo aberto some quando o processo não existe mais
+        std::fs::create_dir_all(dir.join(".forbidden")).unwrap();
+        std::fs::write(running_file(&dir), "4294967294\njava").unwrap();
+        assert!(!still_running(&dir));
+        assert!(!running_file(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
