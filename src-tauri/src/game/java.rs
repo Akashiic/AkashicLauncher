@@ -1,5 +1,6 @@
-//! Java 8 (Azul Zulu 8u512): usa o runtime empacotado com o launcher, se houver;
-//! senão baixa da Azul no primeiro uso, confere o SHA-256 fixado aqui e extrai.
+//! Java 21 (Azul Zulu), o único que o launcher usa: o runtime empacotado com o
+//! launcher, se houver; senão baixa da Azul no primeiro uso, confere o SHA-256
+//! fixado aqui e extrai. O Forge 1.7.10 abre nele por causa do lwjgl3ify (forge.rs).
 
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,12 @@ use tokio::fs;
 use super::net::Net;
 use super::progress::Progress;
 
-pub const RUNTIME_DIR: &str = "zulu-8u512";
+/// Versão maior exigida (vale também para o Java personalizado).
+pub const MAJOR: u32 = 21;
+pub const LABEL: &str = "Java 21 (Zulu 21.0.13.1)";
+const RUNTIME_DIR: &str = "zulu-21";
+/// Pastas de Java 8 que versões antigas do launcher baixavam: apagadas depois da troca.
+const OLD_RUNTIMES: &[&str] = &["zulu-8u512"];
 
 struct Package {
     url: &'static str,
@@ -17,26 +23,25 @@ struct Package {
     zip: bool,
 }
 
-/// Pacotes JRE oficiais (metadados da Azul, hashes fixados).
-/// LWJGL 2.9.1 (Minecraft 1.7.10) só tem nativos x86/x64: no Mac com Apple
-/// Silicon usamos o Java x64 via Rosetta, como o launcher oficial fazia.
+/// Pacotes JRE oficiais (metadados da Azul, hashes fixados). No Mac com Apple
+/// Silicon continua o Java x64 via Rosetta: o JInput do 1.7.10 só tem nativos x64.
 fn package() -> Option<Package> {
     if cfg!(target_os = "windows") {
         Some(Package {
-            url: "https://cdn.azul.com/zulu/bin/zulu8.98.0.111-ca-jre8.0.512-win_x64.zip",
-            sha256: "a07b4d154aebe5ea610fa6caa5bcaa2a858b3ae5c5b13d9162aa0f98675b26b1",
+            url: "https://cdn.azul.com/zulu/bin/zulu21.54.201-ca-jre21.0.13.1-win_x64.zip",
+            sha256: "888995f738298e22c34c3e4bf72230573360e4b63a19455ec76c0bf59235a972",
             zip: true,
         })
     } else if cfg!(target_os = "macos") {
         Some(Package {
-            url: "https://cdn.azul.com/zulu/bin/zulu8.98.0.111-ca-jre8.0.512-macosx_x64.tar.gz",
-            sha256: "a420fa51f4a1ba464369c8e5e7e44576a7e5f91887b725649d5bf1b99a566567",
+            url: "https://cdn.azul.com/zulu/bin/zulu21.54.201-ca-jre21.0.13.1-macosx_x64.tar.gz",
+            sha256: "e6b4c7cd15ace6ae2a1e6f724c41e444b1f7ce4831f5b0cf10f26727556d8ee5",
             zip: false,
         })
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Some(Package {
-            url: "https://cdn.azul.com/zulu/bin/zulu8.98.0.111-ca-jre8.0.512-linux_x64.tar.gz",
-            sha256: "3844c96fd5305b96d0866551997d9a1b9cdabb8750a8c1ae844318caa36f5156",
+            url: "https://cdn.azul.com/zulu/bin/zulu21.54.201-ca-jre21.0.13.1-linux_x64.tar.gz",
+            sha256: "f38eaca721b30cf779c745999b8320aa4ac5660c261a6b87bd7b953d1b59f63b",
             zip: false,
         })
     } else {
@@ -79,7 +84,49 @@ pub fn find_java(root: &Path) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
-/// Garante o Java e devolve o caminho do executável.
+/// "21.0.13.1" → 21; "1.8.0_512" → 8.
+fn parse_major(version: &str) -> Option<u32> {
+    let mut parts = version.trim().trim_matches('"').split(|c: char| !c.is_ascii_digit());
+    match parts.next()?.parse().ok()? {
+        1 => parts.next()?.parse().ok(),
+        n => Some(n),
+    }
+}
+
+/// Versão maior de um Java qualquer: pelo arquivo `release` da instalação ou, sem
+/// ele, perguntando ao próprio Java (`java -version`).
+pub async fn major_version(java: &Path) -> Option<u32> {
+    if let Some(home) = java.parent().and_then(Path::parent) {
+        if let Ok(text) = fs::read_to_string(home.join("release")).await {
+            if let Some(m) = text.lines().find_map(|l| l.strip_prefix("JAVA_VERSION=")).and_then(parse_major) {
+                return Some(m);
+            }
+        }
+    }
+    // o javaw.exe não escreve nada: pergunta ao java.exe ao lado dele
+    let console = java.with_file_name(if cfg!(windows) { "java.exe" } else { "java" });
+    let mut cmd = tokio::process::Command::new(if console.is_file() { &console } else { java });
+    cmd.arg("-version").stdin(std::process::Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await.ok()?.ok()?;
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    text.split_once("version \"").and_then(|(_, v)| parse_major(v))
+}
+
+/// Apaga o Java 8 que versões antigas do launcher deixaram em `runtime/`.
+pub async fn remove_old_runtimes(runtime_root: &Path) -> bool {
+    let mut removed = false;
+    for name in OLD_RUNTIMES {
+        let dir = runtime_root.join(name);
+        if fs::metadata(&dir).await.is_ok() {
+            removed |= fs::remove_dir_all(&dir).await.is_ok();
+        }
+    }
+    removed
+}
+
+/// Garante o Java 21 e devolve o caminho do executável.
 pub async fn ensure(net: &Net, prog: &Progress, runtime_root: &Path, cache: &Path, bundled: Option<&Path>) -> Result<PathBuf> {
     // 1) runtime que veio no instalador
     if let Some(b) = bundled {
@@ -88,7 +135,7 @@ pub async fn ensure(net: &Net, prog: &Progress, runtime_root: &Path, cache: &Pat
         }
     }
     let Some(pkg) = package() else {
-        bail!("este sistema não tem um Java 8 compatível com o Minecraft 1.7.10; escolha um Java nas configurações");
+        bail!("este sistema não tem um pacote do Java 21; escolha um Java 21 instalado nas configurações");
     };
     let dest = runtime_root.join(RUNTIME_DIR);
     let marker = dest.join(".forbidden-ok");
@@ -105,7 +152,7 @@ pub async fn ensure(net: &Net, prog: &Progress, runtime_root: &Path, cache: &Pat
     // o tamanho da Azul é aproximado: a garantia é o SHA-256
     net.fetch_resumable(pkg.url, &archive, None, Some(pkg.sha256), prog)
         .await
-        .context("baixando o Java (Azul Zulu 8u512)")?;
+        .context("baixando o Java 21 (Azul Zulu)")?;
     prog.set_current("Extraindo o Java");
     let tmp = runtime_root.join(".extract-java");
     let _ = fs::remove_dir_all(&tmp).await;
@@ -122,7 +169,7 @@ pub async fn ensure(net: &Net, prog: &Progress, runtime_root: &Path, cache: &Pat
     })
     .await?
     .context("extraindo o Java")?;
-    // o pacote vem com uma pasta raiz (zulu8...-win_x64): ela vira runtime/zulu-8u512
+    // o pacote vem com uma pasta raiz (zulu21...-win_x64): ela vira runtime/zulu-21
     let mut entries = std::fs::read_dir(&tmp)?.flatten().map(|e| e.path()).collect::<Vec<_>>();
     let inner = if entries.len() == 1 && entries[0].is_dir() { entries.remove(0) } else { tmp.clone() };
     let _ = fs::remove_dir_all(&dest).await;
@@ -139,8 +186,7 @@ pub async fn ensure(net: &Net, prog: &Progress, runtime_root: &Path, cache: &Pat
 // O driver antigo da Intel não entrega OpenGL acelerado a programas que se
 // declaram compatíveis com o Windows 10 (ou 8.1) no manifesto do .exe: o
 // Minecraft quebra com "Pixel format not accelerated" já no Display.create
-// vanilla. O Java passou a declarar isso no 8u60 (por isso essas placas só
-// rodavam com Java 8u51). Aqui fazemos uma cópia do javaw.exe com essas duas
+// vanilla. O Java declara isso desde o 8u60, e o 21 também. Aqui fazemos uma cópia do javaw.exe com essas duas
 // linhas do manifesto viradas comentário XML do MESMO tamanho: nada muda na
 // estrutura do .exe, só o que o Windows (e o driver) enxergam.
 
@@ -226,10 +272,10 @@ mod intelhd_tests {
     #[cfg(windows)]
     #[test]
     fn copia_roda_no_windows() {
-        let Ok(home) = std::env::var("JAVA_HOME_8_X64") else { return };
+        let Ok(home) = std::env::var("JAVA_HOME_21_X64") else { return };
         let java = std::path::Path::new(&home).join("bin").join("java.exe");
         let copy = legacy_gl_java(&java).unwrap();
-        assert_ne!(copy, java, "o Java 8 do runner declara Windows 10: precisava de cópia");
+        assert_ne!(copy, java, "o Java 21 do runner declara Windows 10: precisava de cópia");
         let out = std::process::Command::new(&copy).arg("-version").output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         println!("{} -version: {}", copy.display(), String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or(""));
@@ -245,5 +291,34 @@ mod intelhd_tests {
         let diff = original.iter().zip(&out).filter(|(a, b)| a != b).count();
         assert!(diff > 0 && diff <= WIN10.len() + WIN81.len(), "{diff} bytes diferentes");
         println!("javaw real: {diff} bytes do manifesto viraram comentário");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versao_maior_do_java() {
+        for (v, m) in [("\"21.0.13.1\"", Some(21)), ("21", Some(21)), ("21-ea", Some(21)), ("1.8.0_512", Some(8)), ("17.0.9\" 2023-10-17", Some(17)), ("", None), ("abc", None)] {
+            assert_eq!(parse_major(v), m, "{v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn le_a_versao_da_instalacao_e_apaga_so_o_java_8_antigo() {
+        let root = std::env::temp_dir().join(format!("forbidden-java-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, version) in [("zulu-8u512", "1.8.0_512"), ("zulu-21", "21.0.13.1")] {
+            std::fs::create_dir_all(root.join(dir).join("bin")).unwrap();
+            std::fs::write(root.join(dir).join("release"), format!("IMPLEMENTOR=\"Azul\"\nJAVA_VERSION=\"{version}\"\n")).unwrap();
+        }
+        assert_eq!(major_version(&root.join("zulu-8u512/bin/java")).await, Some(8));
+        assert_eq!(major_version(&root.join("zulu-21/bin/java")).await, Some(MAJOR));
+        assert_eq!(major_version(&root.join("nada/bin/java")).await, None);
+        assert!(remove_old_runtimes(&root).await);
+        assert!(!root.join("zulu-8u512").exists() && root.join("zulu-21").exists());
+        assert!(!remove_old_runtimes(&root).await);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

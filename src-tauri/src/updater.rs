@@ -52,10 +52,15 @@ pub async fn launcher_check_update(app: AppHandle, pending: State<'_, PendingUpd
 /// Baixa, confere a assinatura, instala e reinicia o launcher.
 #[tauri::command]
 pub async fn launcher_install_update(app: AppHandle, pending: State<'_, PendingUpdate>) -> Result<(), String> {
-    if app.state::<crate::game::GameState>().running.load(std::sync::atomic::Ordering::Relaxed) {
+    let game = app.state::<crate::game::GameState>();
+    if game.running.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("Feche o jogo antes de atualizar o launcher.".into());
     }
-    let update = pending.0.lock().unwrap().take().ok_or("Nenhuma atualização pendente.")?;
+    // instalar reinicia o launcher: não pode cortar um JOGAR no meio, nem deixar um
+    // começar durante o download
+    let _busy = crate::game::begin(&game)?;
+    // continua pendente até dar certo: se a internet cair, o botão funciona de novo
+    let update = pending.0.lock().unwrap().clone().ok_or("Nenhuma atualização pendente.")?;
     let progress_app = app.clone();
     let mut downloaded = 0u64;
     update

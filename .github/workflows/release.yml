@@ -84,7 +84,9 @@ jobs:
           # os instaladores são compilados e anexados como artefatos de qualquer jeito
           publish=true
           if [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
-            if gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' | grep -qx "v$version"; then
+            # se a consulta falhar, o passo falha: tratar o erro como "não existe" republicaria a versão
+            tags=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+            if grep -qxF "v$version" <<< "$tags"; then
               publish=false
               echo "::notice::A versão v$version já tem release: só os artefatos serão gerados. Para lançar outra, rode npm run release <nova versão> e faça push."
             fi

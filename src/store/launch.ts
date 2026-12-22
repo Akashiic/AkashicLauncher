@@ -1,12 +1,12 @@
 import { create } from 'zustand'
 import { audio } from '@/audio/AudioManager'
 import { toast } from '@/store/toasts'
-import { activeAccount, useSettings } from '@/store/settings'
+import { activeAccount, closeLauncher, useSettings } from '@/store/settings'
 import { bridge } from '@/lib/bridge'
 import { authErrorTitle, authMessage, isAuthFailure } from '@/lib/auth'
 import { useUi } from '@/store/ui'
 import { JAVA_RUNTIME, javaLabel } from '@/lib/java'
-import { describeUpdate, formatMB, packRef, parseTag, type ModpackRelease } from '@/lib/modpack'
+import { compareVersions, describeUpdate, formatMB, packRef, parseTag, type ModpackRelease } from '@/lib/modpack'
 import { normalizeFlags } from '@/lib/jvm'
 import { modpackState, useModpack } from '@/store/modpack'
 
@@ -33,6 +33,7 @@ interface LaunchStore {
   eta: number
   sessionStart: number
   logs: string[]
+  clearLogs(): void
   play(): void
   verifyOnly(): void
   cancel(): void
@@ -46,13 +47,13 @@ const MOD_FILES = [
   'mods/EnderIO-1.7.10-2.3.0.429.jar', 'mods/Railcraft_1.7.10-9.12.2.0.jar', 'mods/Witchery-0.24.1.jar',
   'mods/BiomesOPlenty-1.7.10-2.1.0.jar', 'mods/ExtraUtilities-1.2.12.jar', 'mods/ThermalExpansion-4.1.5.jar',
   'config/forge.cfg', 'config/thaumcraft.cfg', 'assets/indexes/1.7.10.json', 'libraries/net/minecraftforge/forge-10.13.4.1614.jar',
-  'libraries/org/lwjgl/lwjgl/2.9.1/lwjgl-2.9.1.jar', 'versions/1.7.10/1.7.10.jar', 'resourcepacks/Akashic-UI.zip',
+  'libraries/org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3.jar', 'versions/1.7.10/1.7.10.jar', 'resourcepacks/Akashic-UI.zip',
 ]
 
 const BOOT_LOGS = [
   '[Client thread/INFO] [FML]: Forge Mod Loader version 7.99.40.1614 for Minecraft 1.7.10 loading',
   `[Client thread/INFO] [FML]: Java is ${JAVA_RUNTIME.vmBanner}`,
-  '[Client thread/INFO] [LaunchWrapper]: Loading tweak class name cpw.mods.fml.common.launcher.FMLTweaker',
+  '[Client thread/INFO] [LaunchWrapper]: Installing tweaker cpw.mods.fml.common.launcher.FMLTweaker',
   '[Client thread/INFO] [FML]: Searching ./mods for mods',
   '[Client thread/INFO] [FML]: Forge Mod Loader has identified 186 mods to load',
   '[Client thread/INFO] [FastCraft]: FastCraft 1.25 loaded.',
@@ -91,6 +92,14 @@ let runTimer: number | undefined
 let hideTimer: number | undefined
 
 let unlisten: (() => void)[] = []
+
+/**
+ * Operação atual. Conferir a conta e as versões no GitHub acontece antes de o Rust
+ * começar: CANCELAR nessa hora troca o número, e a operação antiga para no próximo passo.
+ */
+let attempt = 0
+/** A operação já está no Rust (é ele que cancela). */
+let inRust = false
 
 const MB = 1024 * 1024
 
@@ -161,7 +170,7 @@ export const useLaunch = create<LaunchStore>((set, get) => {
     log(account ? `[Launcher] Perfil: ${account.username} (${account.type === 'microsoft' ? 'Microsoft' : 'offline'}) · UUID ${account.uuid}` : '[Launcher] Nenhum perfil selecionado')
     const java = settings.javaMode === 'custom' && settings.javaPath.trim() ? settings.javaPath.trim() : JAVA_RUNTIME.executable
     log(`[Launcher] Java: ${settings.javaMode === 'custom' ? 'personalizado' : javaLabel}`)
-    log(`[Launcher] ${java} -Xms1G -Xmx${settings.memoryGb}G ${normalizeFlags(settings.jvmArgs)} net.minecraft.launchwrapper.Launch`)
+    log(`[Launcher] ${java} -Xms1G -Xmx${settings.memoryGb}G ${normalizeFlags(settings.jvmArgs)} com.gtnewhorizons.retrofuturabootstrap.MainStartOnFirstThread`)
     let i = 0
     clear()
     timer = window.setInterval(() => {
@@ -197,13 +206,14 @@ export const useLaunch = create<LaunchStore>((set, get) => {
       hideTimer = window.setTimeout(() => {
         if (get().phase === 'running') {
           log('[Launcher] Minimizado para a bandeja do sistema.')
+          void useSettings.getState().flush()
           bridge.window.hide()
         }
       }, 1600)
     }
     if (behavior === 'close' && bridge.isDesktop) {
       window.clearTimeout(hideTimer)
-      hideTimer = window.setTimeout(() => bridge.window.close(), 1600)
+      hideTimer = window.setTimeout(() => void closeLauncher(), 1600)
     }
     if (!bridge.game) runTimer = window.setInterval(() => log(RUNTIME_LOGS[Math.floor(Math.random() * RUNTIME_LOGS.length)]), 1600)
   }
@@ -261,25 +271,28 @@ export const useLaunch = create<LaunchStore>((set, get) => {
       game.on('game:window', () => {
         if (get().phase === 'launching') running()
       }),
-      game.on('game:exit', ({ code, crashReport, diagnosis }) => {
+      game.on('game:exit', ({ code, stopped, crashReport, diagnosis }) => {
         const p = get().phase
-        if (p !== 'running' && p !== 'launching' && p !== 'stopping') return
+        // o Java pode fechar antes de a chamada do JOGAR terminar: qualquer fase conta
+        if (p === 'ready') return
+        // sem código = encerrado pelo sistema
+        const failed = code !== 0 && !stopped && p !== 'stopping'
         window.clearTimeout(hideTimer)
         set({ phase: 'stopping' })
         log(`[Launcher] O jogo fechou (código ${code ?? '—'}).`)
         bridge.window.setGameRunning(false)
         bridge.window.show() // volta da bandeja
-        if (code !== null && code !== 0 && p !== 'stopping' && diagnosis) {
+        if (failed && diagnosis) {
           // problema conhecido: janela com o passo a passo (e o site do driver)
           audio.play('error')
           log(`[Launcher] Diagnóstico: ${diagnosis.title}${diagnosis.gpus.length ? ` · placa(s): ${diagnosis.gpus.join(', ')}` : ''}`)
           useUi.getState().setCrashHelp({ ...diagnosis, report: crashReport })
-        } else if (code !== null && code !== 0 && p !== 'stopping') {
+        } else if (failed) {
           audio.play('error')
           toast({
             kind: 'error',
             title: 'O Minecraft fechou com erro',
-            body: crashReport ? `Relatório de erro salvo em ${crashReport}` : `Código de saída ${code}. Veja os logs para detalhes.`,
+            body: crashReport ? `Relatório de erro salvo em ${crashReport}` : code === null ? 'O sistema encerrou o jogo (pode ser falta de memória). Veja os logs para detalhes.' : `Código de saída ${code}. Veja os logs para detalhes.`,
           }, 9000)
         }
         window.setTimeout(backToReady, 700)
@@ -297,7 +310,7 @@ export const useLaunch = create<LaunchStore>((set, get) => {
    * atualiza nick e skin se mudaram em minecraft.net. Devolve o tipo com que o
    * jogo vai abrir, ou null se não dá para jogar com essa conta agora.
    */
-  const checkMicrosoft = async (account: NonNullable<ReturnType<typeof accountForLaunch>>): Promise<'microsoft' | 'offline' | null> => {
+  const checkMicrosoft = async (account: NonNullable<ReturnType<typeof accountForLaunch>>, alive: () => boolean): Promise<'microsoft' | 'offline' | null> => {
     if (account.type !== 'microsoft' || !bridge.auth) return account.type
     set({ stage: 'Conta Microsoft' })
     try {
@@ -309,6 +322,7 @@ export const useLaunch = create<LaunchStore>((set, get) => {
       log(`[Launcher] Conta Microsoft validada: ${p.username}`)
       return 'microsoft'
     } catch (e) {
+      if (!alive()) return null
       // sem internet até a Microsoft: abre sem validar (singleplayer e servidores offline continuam)
       if (isAuthFailure(e) && (e.code === 'network' || e.code === 'timeout')) {
         log(`[Launcher] ${e.message} Abrindo sem validar a conta.`)
@@ -334,21 +348,30 @@ export const useLaunch = create<LaunchStore>((set, get) => {
     audio.stopBgm(3)
     audio.stopAmbience(2.5)
     set({ phase: 'verifying', stage: 'Preparando', progress: 0, filesDone: 0, filesTotal: 0, bytesDone: 0, bytesTotal: 0, speed: 0, eta: 0, currentFile: '' })
-    const type = await checkMicrosoft(account)
+    const me = ++attempt
+    inRust = false
+    const type = await checkMicrosoft(account, () => me === attempt)
+    if (me !== attempt) return
     if (!type) {
       backToReady()
       return
     }
     // versão mais nova do modpack: releases TEOF- do GitHub
     const mp = useModpack.getState()
-    if (mp.status !== 'ready') await mp.check()
-    const { latest, fromCache } = useModpack.getState()
+    if (mp.status !== 'ready' || mp.fromCache) await mp.check()
+    if (me !== attempt) return
+    const { latest, releases, fromCache } = useModpack.getState()
     if (fromCache) log('[Launcher] Sem conexão com o GitHub — usando a última lista de versões salva.')
     // sempre a versão mais nova: instala na 1ª vez, atualiza ou repara antes de abrir
-    const pack = packRef(latest)
+    // (a menos que a instalada seja mais nova: o .zip dela pode ter saído do ar por um
+    // instante, e isso não é motivo para voltar de versão)
+    const installed = useSettings.getState().settings.modpackVersion
+    const newer = !!installed && !!latest && compareVersions(latest.parts, installed) < 0
+    const pack = packRef(newer ? releases.find((r) => r.version === installed) : latest)
     if (latest && !latest.asset) log(`[Launcher] O release ${latest.tag} não tem .zip anexado.`)
     const { settings } = useSettings.getState()
     const custom = settings.javaMode === 'custom' && settings.javaPath.trim() ? settings.javaPath.trim() : null
+    inRust = true
     try {
       await game.play({
         account: { username: account.username, uuid: account.uuid, type },
@@ -359,20 +382,23 @@ export const useLaunch = create<LaunchStore>((set, get) => {
         gpuPreference: settings.gpuPreference,
         compatGpu: settings.compatGpu,
         verifyPack: settings.verifyPack,
+        resolution: settings.resolution,
       })
       const now = get().phase
       if (now === 'verifying' || now === 'downloading') set({ phase: 'launching' })
     } catch (e) {
       const msg = String(e)
-      if (msg === 'cancelado') {
-        log('[Launcher] Operação cancelada pelo usuário.')
-        toast({ kind: 'info', title: 'Operação cancelada' })
-      } else {
-        audio.play('error')
-        toast({ kind: 'error', title: 'Não foi possível abrir o jogo', body: msg }, 10000)
-      }
+      if (msg === 'cancelado') return cancelledByUser()
+      audio.play('error')
+      toast({ kind: 'error', title: 'Não foi possível abrir o jogo', body: msg }, 10000)
       backToReady()
     }
+  }
+
+  const cancelledByUser = () => {
+    log('[Launcher] Operação cancelada pelo usuário.')
+    toast({ kind: 'info', title: 'Operação cancelada' })
+    backToReady()
   }
 
   const backToReady = () => {
@@ -395,6 +421,7 @@ export const useLaunch = create<LaunchStore>((set, get) => {
     eta: 0,
     sessionStart: 0,
     logs: [line('[Launcher] Forbidden Series Launcher pronto.')],
+    clearLogs: () => set({ logs: [] }),
     play() {
       if (get().phase !== 'ready') return
       if (bridge.game) return void playNative()
@@ -430,18 +457,38 @@ export const useLaunch = create<LaunchStore>((set, get) => {
         listenNative()
         set({ phase: 'verifying', stage: 'Conferindo arquivos', progress: 0, filesDone: 0, filesTotal: 0, bytesDone: 0, bytesTotal: 0 })
         // o release da versão instalada (para conferir e reparar os arquivos do pack)
-        const installed = useSettings.getState().settings.modpackVersion
-        const rel = useModpack.getState().releases.find((r) => r.version === installed)
-        bridge.game
-          .verify(packRef(rel))
-          .then(({ checked, repaired }) => {
+        const game = bridge.game
+        const me = ++attempt
+        inRust = false
+        const run = async () => {
+          const mp = useModpack.getState()
+          // sem a lista de versões o pack ficaria de fora da conferência
+          if (!mp.releases.length || mp.status === 'checking') await mp.check()
+          if (me !== attempt) return null
+          inRust = true
+          const installed = useSettings.getState().settings.modpackVersion
+          return game.verify(packRef(useModpack.getState().releases.find((r) => r.version === installed)))
+        }
+        run()
+          .then((r) => {
+            if (!r) return
+            const { checked, repaired, damaged } = r
+            if (damaged) {
+              audio.play('error')
+              toast({ kind: 'warning', title: 'Arquivos do modpack com problema', body: `${damaged === 1 ? '1 arquivo está' : `${damaged} arquivos estão`} faltando ou corrompidos, e o release desta versão não está acessível agora. Conecte-se e clique em JOGAR para restaurar.` }, 9000)
+              return
+            }
             audio.play('success')
             toast({ kind: 'success', title: 'Arquivos conferidos', body: repaired ? `${checked} arquivos conferidos; ${repaired === 1 ? '1 foi baixado' : `${repaired} foram baixados`} de novo.` : `${checked} arquivos conferidos, nenhum corrompido.` })
           })
           .catch((e) => {
-            if (String(e) !== 'cancelado') toast({ kind: 'error', title: 'Falha na verificação', body: String(e) })
+            if (String(e) === 'cancelado') toast({ kind: 'info', title: 'Verificação cancelada' })
+            else {
+              audio.play('error')
+              toast({ kind: 'error', title: 'Falha na verificação', body: String(e) }, 9000)
+            }
           })
-          .finally(() => backToReady())
+          .finally(() => me === attempt && backToReady())
         return
       }
       verify(() => {
@@ -457,6 +504,11 @@ export const useLaunch = create<LaunchStore>((set, get) => {
       if (p !== 'verifying' && p !== 'downloading') return
       audio.play('close')
       if (bridge.game) {
+        if (!inRust) {
+          attempt++
+          cancelledByUser()
+          return
+        }
         void bridge.game.cancel() // o Rust interrompe e a chamada termina com "cancelado"
         return
       }
@@ -469,9 +521,14 @@ export const useLaunch = create<LaunchStore>((set, get) => {
       if (bridge.game) {
         set({ phase: 'stopping' })
         log('[Launcher] Fechando o jogo...')
-        void bridge.game.stop().then((ok) => {
-          if (!ok) window.setTimeout(backToReady, 300) // processo já tinha terminado
-        })
+        // aberto: fecha (chega `game:exit`); ainda abrindo: cancela (o JOGAR termina com "cancelado")
+        void bridge.game
+          .stop()
+          .catch(() => false)
+          .then((ok) => {
+            // processo já tinha terminado
+            if (!ok) window.setTimeout(() => get().phase === 'stopping' && backToReady(), 300)
+          })
         return
       }
       clear()

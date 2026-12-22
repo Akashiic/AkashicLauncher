@@ -44,6 +44,7 @@ interface GhAsset {
   name: string
   size: number
   browser_download_url: string
+  state?: string // "uploaded" quando o envio terminou
   digest?: string | null // "sha256:..."
 }
 interface GhRelease {
@@ -76,14 +77,14 @@ export function compareVersions(a: number[] | string, b: number[] | string) {
   return 0
 }
 
-/** Arquivo do modpack no release: o .zip (o maior, se houver mais de um). */
 /**
  * O .zip do pack num release. Um release pode ter mais de um anexo (ex.:
  * "TEOF-5.6.zip" e "TEOF-5.6-MANUAL.zip"): vale o que tem o nome exato da tag;
  * senão, um que não seja variante manual/servidor/código; só então o maior.
  */
 export function pickAsset(assets: GhAsset[], tag = ''): ModpackAsset | null {
-  const zips = assets.filter((a) => a.name.toLowerCase().endsWith('.zip'))
+  // envio ainda em andamento no GitHub: o arquivo existe na lista, mas não baixa
+  const zips = assets.filter((a) => a.name.toLowerCase().endsWith('.zip') && (a.state ?? 'uploaded') === 'uploaded')
   const exact = zips.find((a) => tag && a.name.toLowerCase() === `${tag.toLowerCase()}.zip`)
   const regular = zips.filter((a) => !/manual|server|servidor|source|src/i.test(a.name)).sort((x, y) => y.size - x.size)
   const best = exact ?? regular[0] ?? zips.sort((x, y) => y.size - x.size)[0]
@@ -115,6 +116,13 @@ export function toModpackReleases(data: GhRelease[], includePrerelease = false):
     .sort((a, b) => compareVersions(b.parts, a.parts))
 }
 
+/**
+ * A versão a instalar: a mais nova que já tem o .zip. Entre criar o release e o envio
+ * do arquivo terminar passam minutos, e nesse intervalo vale a anterior.
+ */
+export const latestInstallable = (releases: ModpackRelease[]): ModpackRelease | null => releases.find((r) => r.asset) ?? releases[0] ?? null
+
+const TIMEOUT_MS = 15_000
 const CACHE_KEY = 'akashic.modpack.releases.v1'
 interface Cache {
   etag: string | null
@@ -125,7 +133,8 @@ interface Cache {
 function readCache(): Cache | null {
   try {
     const raw = localStorage.getItem(CACHE_KEY)
-    return raw ? (JSON.parse(raw) as Cache) : null
+    const c = raw ? (JSON.parse(raw) as Cache) : null
+    return c && Array.isArray(c.data) ? c : null
   } catch {
     return null
   }
@@ -149,7 +158,8 @@ export async function fetchModpackReleases(signal?: AbortSignal): Promise<FetchR
   const cache = readCache()
   try {
     const res = await fetch(RELEASES_URL, {
-      signal,
+      // rede que não responde não pode prender o JOGAR
+      signal: signal ?? AbortSignal.timeout(TIMEOUT_MS),
       // o cache HTTP do WebView poderia esconder uma versão nova: quem decide é o ETag abaixo
       cache: 'no-store',
       headers: {
@@ -162,13 +172,16 @@ export async function fetchModpackReleases(signal?: AbortSignal): Promise<FetchR
       writeCache({ ...cache, fetchedAt: Date.now() })
       return { releases: toModpackReleases(cache.data), fromCache: false, fetchedAt: Date.now() }
     }
-    if (!res.ok) throw new Error(res.status === 403 ? 'Limite de consultas ao GitHub atingido. Tente em alguns minutos.' : `GitHub respondeu ${res.status}.`)
+    if (!res.ok) throw new Error(res.status === 403 || res.status === 429 ? 'Limite de consultas ao GitHub atingido. Tente em alguns minutos.' : `GitHub respondeu ${res.status}.`)
     const data = (await res.json()) as GhRelease[]
+    // página de login de Wi-Fi, proxy...: não troca o cache bom por isso
+    if (!Array.isArray(data)) throw new Error('Resposta inesperada do GitHub.')
     writeCache({ etag: res.headers.get('ETag'), fetchedAt: Date.now(), data })
     return { releases: toModpackReleases(data), fromCache: false, fetchedAt: Date.now() }
   } catch (e) {
-    if ((e as Error).name === 'AbortError') throw e
+    if (signal?.aborted) throw e
     if (cache) return { releases: toModpackReleases(cache.data), fromCache: true, fetchedAt: cache.fetchedAt }
+    if ((e as Error).name === 'TimeoutError') throw new Error('O GitHub demorou demais para responder.')
     throw e instanceof Error ? e : new Error('Falha ao consultar o GitHub.')
   }
 }

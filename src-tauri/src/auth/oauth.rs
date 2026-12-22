@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use base64::Engine;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use rand::Rng;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -88,13 +89,25 @@ impl Loopback {
 
     /// Espera o navegador voltar com `?code=...&state=...` e devolve o código.
     pub async fn wait(&self, state: &str, timeout: Duration) -> Result<String, Failure> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        // o navegador abre conexões de reserva e não manda nada nelas: cada uma é lida
+        // em paralelo, senão a que traz o código ficaria esperando
+        let mut open = FuturesUnordered::new();
         loop {
-            let mut sock = tokio::time::timeout_at(deadline, self.accept())
-                .await
-                .map_err(|_| Failure::new("timeout", "O login no navegador demorou demais. Tente de novo."))?
-                .map_err(|e| Failure::other(e.to_string()))?;
-            let Some(target) = read_target(&mut sock).await else { continue };
+            let (mut sock, target) = tokio::select! {
+                _ = &mut deadline => return Err(Failure::new("timeout", "O login no navegador demorou demais. Tente de novo.")),
+                r = self.accept() => {
+                    let mut sock = r.map_err(|e| Failure::other(e.to_string()))?;
+                    open.push(async move {
+                        let target = read_target(&mut sock).await;
+                        (sock, target)
+                    });
+                    continue;
+                }
+                Some(done) = open.next() => done,
+            };
+            let Some(target) = target else { continue };
             match parse_callback(&target, state) {
                 Callback::Ignore => {
                     let _ = respond(&mut sock, "404 Not Found", "").await;
@@ -146,6 +159,10 @@ pub fn parse_callback(target: &str, expected_state: &str) -> Callback {
     }
     let get = |k: &str| url.query_pairs().find(|(key, _)| key == k).map(|(_, v)| v.into_owned());
     if let Some(err) = get("error") {
+        // sem o nosso `state`, veio de outra página: não derruba o login
+        if get("state").as_deref() != Some(expected_state) {
+            return Callback::Ignore;
+        }
         return Callback::Failed(match err.as_str() {
             "access_denied" => Failure::new("cancelled", "Login cancelado na página da Microsoft."),
             _ => Failure::other(format!("A Microsoft recusou o login: {}", get("error_description").unwrap_or(err))),
@@ -184,10 +201,16 @@ h1{{margin:0 0 6px;font-size:26px;letter-spacing:.5px;text-transform:uppercase}}
     )
 }
 
-#[derive(Deserialize)]
 pub struct Tokens {
     pub access_token: String,
     pub refresh_token: String,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    /// na renovação pode não vir: o atual continua valendo (RFC 6749, seção 6)
+    refresh_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -198,11 +221,14 @@ struct TokenError {
 }
 
 async fn token_request(client: &reqwest::Client, ep: &Endpoints, form: &[(&str, &str)]) -> Result<Tokens, Failure> {
+    let current = form.iter().find(|(k, _)| *k == "refresh_token").map(|(_, v)| v.to_string());
     let res = client.post(&ep.ms_token).form(form).send().await.map_err(Failure::network)?;
     let status = res.status();
     let body = res.text().await.map_err(Failure::network)?;
     if status.is_success() {
-        return serde_json::from_str(&body).map_err(|e| Failure::other(format!("resposta inesperada da Microsoft: {e}")));
+        let r: TokenResponse = serde_json::from_str(&body).map_err(|e| Failure::other(format!("resposta inesperada da Microsoft: {e}")))?;
+        let refresh_token = r.refresh_token.or(current).ok_or_else(|| Failure::other("a Microsoft não devolveu o token de renovação"))?;
+        return Ok(Tokens { access_token: r.access_token, refresh_token });
     }
     let err: Option<TokenError> = serde_json::from_str(&body).ok();
     Err(match err {
@@ -289,6 +315,17 @@ mod tests {
         assert_eq!(code, "CODIGO");
         let html = browser.await.unwrap();
         assert!(html.contains("Conta conectada"));
+    }
+
+    #[tokio::test]
+    async fn conexao_de_reserva_do_navegador_nao_atrasa_o_login() {
+        let lb = Loopback::bind().await.unwrap();
+        // conexão aberta e muda, como as que o Chrome abre por conta própria
+        let _idle = TcpStream::connect(("127.0.0.1", lb.port)).await.unwrap();
+        let url = format!("http://127.0.0.1:{}/?code=C&state=S", lb.port);
+        tokio::spawn(async move { reqwest::get(url).await });
+        assert_eq!(lb.wait("S", Duration::from_secs(5)).await.unwrap(), "C");
+        assert_eq!(parse_callback("/?error=access_denied&state=OUTRO", "S"), Callback::Ignore);
     }
 
     #[tokio::test]

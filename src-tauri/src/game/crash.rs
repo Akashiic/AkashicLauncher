@@ -66,10 +66,24 @@ pub fn diagnose(text: &str, gpus: impl FnOnce() -> Vec<super::gpu::Gpu>) -> Opti
         "No OpenGL context found in the current thread",
         "Could not create context",
         "Unable to create OpenGL context",
-        "WGL_ARB_create_context",
     ];
     if let Some(ev) = evidence(text, GPU) {
         return Some(gpu_driver(ev, gpus()));
+    }
+    // o Java nem chegou a abrir: a RAM pedida não existe neste PC
+    if let Some(ev) = evidence(text, &["Could not reserve enough space", "insufficient memory for the Java Runtime Environment"]) {
+        return Some(Diagnosis {
+            kind: "memory".into(),
+            title: "Memória demais para este PC".into(),
+            body: "O Java não conseguiu reservar a RAM escolhida nas configurações: o PC não tem essa quantidade livre agora.".into(),
+            steps: vec![
+                "Feche o navegador e outros programas pesados e tente de novo.".into(),
+                "Se continuar, abra Configurações → Desempenho no launcher e diminua a memória em 1 ou 2 GB.".into(),
+            ],
+            gpus: vec![],
+            links: vec![],
+            evidence: ev,
+        });
     }
     if let Some(ev) = evidence(text, &["java.lang.OutOfMemoryError", "GC overhead limit exceeded"]) {
         return Some(Diagnosis {
@@ -229,6 +243,7 @@ mod tests {
     fn outros_crashes() {
         let never = || -> Vec<super::super::gpu::Gpu> { panic!("só consulta a placa no caso de vídeo") };
         assert_eq!(diagnose("java.lang.OutOfMemoryError: Java heap space", never).unwrap().kind, "memory");
+        assert_eq!(diagnose("Could not reserve enough space for 16777216KB object heap", never).unwrap().title, "Memória demais para este PC");
         assert_eq!(diagnose("cpw.mods.fml.common.DuplicateModsFoundException", never).unwrap().kind, "duplicate_mods");
         assert_eq!(diagnose("cpw.mods.fml.common.MissingModsException: Mod x requires y", never).unwrap().kind, "missing_mods");
         assert!(diagnose("java.lang.NullPointerException at foo", never).is_none());

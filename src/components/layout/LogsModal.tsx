@@ -13,9 +13,9 @@ export function LogsModal() {
   const open = useUi((s) => s.logsOpen)
   const setOpen = useUi((s) => s.setLogsOpen)
   const logs = useLaunch((s) => s.logs)
+  const clearLogs = useLaunch((s) => s.clearLogs)
   const phase = useLaunch((s) => s.phase)
   const [follow, setFollow] = useState(true)
-  const [cleared, setCleared] = useState(0)
   const box = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -33,8 +33,6 @@ export function LogsModal() {
     window.addEventListener('keydown', esc)
     return () => window.removeEventListener('keydown', esc)
   }, [open, setOpen])
-
-  const visible = logs.slice(cleared)
 
   return (
     <AnimatePresence>
@@ -75,11 +73,12 @@ export function LogsModal() {
                     icon: Copy,
                     label: 'Copiar',
                     fn: () => {
-                      navigator.clipboard?.writeText(visible.join('\n')).catch(() => {})
-                      toast({ kind: 'info', title: 'Logs copiados' }, 1800)
+                      void (navigator.clipboard?.writeText(logs.join('\n')) ?? Promise.reject())
+                        .then(() => toast({ kind: 'info', title: 'Logs copiados' }, 1800))
+                        .catch(() => toast({ kind: 'error', title: 'Não deu para copiar os logs' }))
                     },
                   },
-                  { icon: Trash2, label: 'Limpar', fn: () => setCleared(logs.length) },
+                  { icon: Trash2, label: 'Limpar', fn: clearLogs },
                   { icon: X, label: 'Fechar', fn: () => setOpen(false), close: true },
                 ].map((b) => (
                   <button
@@ -98,11 +97,11 @@ export function LogsModal() {
                 ))}
               </div>
             </div>
-            <div ref={box} onWheel={() => box.current && setFollow(box.current.scrollTop + box.current.clientHeight >= box.current.scrollHeight - 8)} className="flex-1 overflow-y-auto bg-bg px-5 py-4 font-mono text-[11.5px] leading-[1.7]">
-              {visible.length === 0 && <div className="text-subtle">Sem logs. Clique em JOGAR para ver a saída do jogo aqui.</div>}
-              {visible.map((l, i) => (
+            <div ref={box} onScroll={() => box.current && setFollow(box.current.scrollTop + box.current.clientHeight >= box.current.scrollHeight - 8)} className="flex-1 overflow-y-auto bg-bg px-5 py-4 font-mono text-[11.5px] leading-[1.7]">
+              {logs.length === 0 && <div className="text-subtle">Sem logs. Clique em JOGAR para ver a saída do jogo aqui.</div>}
+              {logs.map((l, i) => (
                 // sem animação por linha: com 600 linhas, abrir os logs travava
-                <div key={cleared + i} className={cn('whitespace-pre-wrap break-all select-text', levelClass(l))}>
+                <div key={i} className={cn('whitespace-pre-wrap break-all select-text', levelClass(l))}>
                   {l}
                 </div>
               ))}

@@ -79,3 +79,8 @@ jobs:
       - name: Testes do login, do cofre (DPAPI) e do Java para Intel HD antiga
         working-directory: src-tauri
         run: cargo test --lib -- 'auth::' 'intelhd_tests::' --nocapture
+
+      # troca de arquivos, configurações e processos se comportam diferente no Windows
+      - name: Testes da instalação do modpack, das configurações e do processo do jogo
+        working-directory: src-tauri
+        run: cargo test --lib -- 'game::modpack::' 'game::net::' 'game::launch::' 'store::' 'system::'

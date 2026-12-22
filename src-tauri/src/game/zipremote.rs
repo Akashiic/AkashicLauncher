@@ -44,10 +44,33 @@ fn u64le(b: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
 }
 
+/// Leitura com limites conferidos: um .zip malformado vira erro, nunca pânico
+/// (o build de release usa `panic = "abort"`: um pânico fecharia o launcher).
+fn try_u64(b: &[u8], i: usize) -> Result<u64> {
+    if b.len() < 8 || i > b.len() - 8 {
+        bail!("índice do .zip truncado");
+    }
+    Ok(u64le(b, i))
+}
+
+/// Pedaço `[off, off + len)` do que já foi lido, com limites conferidos.
+fn slice(b: &[u8], off: u64, len: u64) -> Result<&[u8]> {
+    let start = usize::try_from(off)?;
+    let end = usize::try_from(off.checked_add(len).context("posição inválida no .zip")?)?;
+    b.get(start..end).context("índice do .zip aponta para fora do arquivo")
+}
+
+/// Capacidade inicial de um buffer: o tamanho declarado, sem confiar em valores absurdos.
+fn capacity(n: u64) -> usize {
+    n.min(64 * 1024 * 1024) as usize
+}
+
 /// Busca `[start, end)` do arquivo remoto. Exige resposta 206 (parcial).
 async fn range(net: &Net, url: &str, start: u64, end: u64, prog: Option<&Progress>) -> Result<Vec<u8>> {
-    net.check()?;
-    let resp = net.client().get(url).header(header::RANGE, format!("bytes={start}-{}", end - 1)).send().await?;
+    if end <= start {
+        bail!("pedaço vazio do .zip remoto ({start}..{end})");
+    }
+    let resp = net.or_cancel(net.client().get(url).header(header::RANGE, format!("bytes={start}-{}", end - 1)).send()).await??;
     if matches!(resp.status(), StatusCode::NOT_IMPLEMENTED | StatusCode::RANGE_NOT_SATISFIABLE) {
         return Err(RangeUnsupported.into());
     }
@@ -55,20 +78,34 @@ async fn range(net: &Net, url: &str, start: u64, end: u64, prog: Option<&Progres
     if resp.status() != StatusCode::PARTIAL_CONTENT {
         return Err(RangeUnsupported.into());
     }
-    let mut out = Vec::with_capacity((end - start) as usize);
+    let mut out = Vec::with_capacity(capacity(end - start));
     let mut body = resp.bytes_stream();
-    while let Some(chunk) = body.next().await {
-        net.check()?;
-        let chunk = chunk?;
-        if let Some(p) = prog {
-            p.add_bytes(chunk.len() as u64);
+    let res: Result<()> = async {
+        while let Some(chunk) = net.or_cancel(body.next()).await? {
+            let chunk = chunk?;
+            if let Some(p) = prog {
+                p.add_bytes(chunk.len() as u64);
+            }
+            out.extend_from_slice(&chunk);
         }
-        out.extend_from_slice(&chunk);
+        if out.len() as u64 != end - start {
+            bail!("resposta parcial com tamanho inesperado");
+        }
+        Ok(())
     }
-    if out.len() as u64 != end - start {
-        bail!("resposta parcial com tamanho inesperado");
+    .await;
+    if let Err(e) = res {
+        // a nova tentativa baixa tudo de novo: não conta estes bytes duas vezes
+        if let Some(p) = prog {
+            p.sub_bytes(out.len() as u64);
+        }
+        return Err(e);
     }
     Ok(out)
+}
+
+fn fatal(e: &anyhow::Error) -> bool {
+    super::net::is_cancelled(e) || e.is::<RangeUnsupported>() || !super::net::is_retryable(e)
 }
 
 async fn range_retry(net: &Net, url: &str, start: u64, end: u64, prog: Option<&Progress>) -> Result<Vec<u8>> {
@@ -76,10 +113,10 @@ async fn range_retry(net: &Net, url: &str, start: u64, end: u64, prog: Option<&P
     for attempt in 0..4u64 {
         match range(net, url, start, end, prog).await {
             Ok(v) => return Ok(v),
-            Err(e) if super::net::is_cancelled(&e) || e.is::<RangeUnsupported>() => return Err(e),
+            Err(e) if fatal(&e) => return Err(e),
             Err(e) => {
                 last = Some(e);
-                tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1))).await;
+                net.pause(500 * (attempt + 1)).await?;
             }
         }
     }
@@ -90,7 +127,26 @@ async fn range_retry(net: &Net, url: &str, start: u64, end: u64, prog: Option<&P
 /// Os servidores de anexos do GitHub recusam "os últimos N bytes" (`bytes=-N`),
 /// então o fim do arquivo é pedido com posições exatas.
 async fn remote_size(net: &Net, url: &str) -> Result<u64> {
-    let resp = net.client().get(url).header(header::RANGE, "bytes=0-0").send().await?;
+    let mut last = None;
+    for attempt in 0..3u64 {
+        match remote_size_once(net, url).await {
+            Ok(n) => return Ok(n),
+            Err(e) if fatal(&e) => return Err(e),
+            Err(e) => {
+                last = Some(e);
+                net.pause(500 * (attempt + 1)).await?;
+            }
+        }
+    }
+    Err(last.unwrap())
+}
+
+async fn remote_size_once(net: &Net, url: &str) -> Result<u64> {
+    let resp = net.or_cancel(net.client().get(url).header(header::RANGE, "bytes=0-0").send()).await??;
+    // 5xx, 403 e 404 são falhas do servidor, não falta de suporte a pedaços
+    if resp.status() != StatusCode::NOT_IMPLEMENTED && resp.status() != StatusCode::RANGE_NOT_SATISFIABLE {
+        resp.error_for_status_ref()?;
+    }
     if resp.status() != StatusCode::PARTIAL_CONTENT {
         return Err(RangeUnsupported.into());
     }
@@ -132,8 +188,11 @@ pub async fn read_index(net: &Net, url: &str) -> Result<RemoteZip> {
     // Zip64: o localizador fica 20 bytes antes do EOCD
     if (count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF) && eocd >= 20 && u32le(&tail, eocd - 20) == 0x0706_4b50 {
         let rec_off = u64le(&tail, eocd - 20 + 8);
+        if rec_off.checked_add(56).is_none_or(|e| e > total) {
+            bail!("registro Zip64 inválido");
+        }
         let rec = if rec_off >= tail_start {
-            tail[(rec_off - tail_start) as usize..].to_vec()
+            slice(&tail, rec_off - tail_start, 56)?.to_vec()
         } else {
             range_retry(net, url, rec_off, rec_off + 56, None).await?
         };
@@ -145,9 +204,11 @@ pub async fn read_index(net: &Net, url: &str) -> Result<RemoteZip> {
         cd_offset = u64le(&rec, 48);
     }
 
+    if cd_offset.checked_add(cd_size).is_none_or(|e| e > total) {
+        bail!("índice do .zip aponta para fora do arquivo");
+    }
     let cd = if cd_offset >= tail_start {
-        let s = (cd_offset - tail_start) as usize;
-        tail[s..s + cd_size as usize].to_vec()
+        slice(&tail, cd_offset - tail_start, cd_size)?.to_vec()
     } else {
         range_retry(net, url, cd_offset, cd_offset + cd_size, None).await?
     };
@@ -155,7 +216,7 @@ pub async fn read_index(net: &Net, url: &str) -> Result<RemoteZip> {
 }
 
 fn parse_index(cd: &[u8], count: usize) -> Result<Vec<Entry>> {
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(cd.len() / 46));
     let mut i = 0usize;
     while i + 46 <= cd.len() && u32le(cd, i) == 0x0201_4b50 {
         let method = u16le(cd, i + 10);
@@ -177,15 +238,15 @@ fn parse_index(cd: &[u8], count: usize) -> Result<Vec<Entry>> {
             if id == 0x0001 {
                 let mut p = e + 4;
                 if size == 0xFFFF_FFFF {
-                    size = u64le(cd, p);
+                    size = try_u64(cd, p)?;
                     p += 8;
                 }
                 if comp_size == 0xFFFF_FFFF {
-                    comp_size = u64le(cd, p);
+                    comp_size = try_u64(cd, p)?;
                     p += 8;
                 }
                 if local_offset == 0xFFFF_FFFF {
-                    local_offset = u64le(cd, p);
+                    local_offset = try_u64(cd, p)?;
                 }
             }
             e += 4 + len;
@@ -204,14 +265,15 @@ fn decode(entry: &Entry, buf: &[u8]) -> Result<Vec<u8>> {
     if buf.len() < 30 || u32le(buf, 0) != 0x0403_4b50 {
         bail!("cabeçalho local inválido em {}", entry.name);
     }
-    let start = 30 + u16le(buf, 26) as usize + u16le(buf, 28) as usize;
-    let data = buf.get(start..start + entry.comp_size as usize).with_context(|| format!("dados truncados em {}", entry.name))?;
+    let start = 30 + u16le(buf, 26) as u64 + u16le(buf, 28) as u64;
+    let data = slice(buf, start, entry.comp_size).with_context(|| format!("dados truncados em {}", entry.name))?;
     let out = match entry.method {
         0 => data.to_vec(),
         8 => {
             use std::io::Read;
-            let mut v = Vec::with_capacity(entry.size as usize);
-            flate2::read::DeflateDecoder::new(data).read_to_end(&mut v)?;
+            let mut v = Vec::with_capacity(capacity(entry.size));
+            // um byte além do declarado já basta para o tamanho não conferir
+            flate2::read::DeflateDecoder::new(data).take(entry.size.saturating_add(1)).read_to_end(&mut v)?;
             v
         }
         m => bail!("compressão {m} não suportada em {}", entry.name),
@@ -238,6 +300,9 @@ where
     const GAP: u64 = 256 * 1024;
     const GROUP_MAX: u64 = 24 * 1024 * 1024;
     let mut sorted = entries;
+    if sorted.iter().any(|e| e.local_offset.checked_add(e.comp_size).is_none_or(|end| end > total)) {
+        bail!("índice do .zip aponta para fora do arquivo");
+    }
     sorted.sort_by_key(|e| e.local_offset);
     let mut groups: Vec<Vec<Entry>> = Vec::new();
     for e in sorted {
@@ -253,7 +318,7 @@ where
         groups.push(vec![e]);
     }
     let save = &save;
-    let results: Vec<Result<()>> = stream::iter(groups)
+    let mut results = stream::iter(groups)
         .map(|g| async move {
             let start = g[0].local_offset;
             // a folga do cabeçalho pode passar do fim do arquivo: pede só o que existe
@@ -262,16 +327,21 @@ where
             let bytes = range_retry(net, url, start, end, Some(prog)).await?;
             for e in &g {
                 let off = (e.local_offset - start) as usize;
-                let data = decode(e, &bytes[off..])?;
+                let buf = bytes.get(off..).unwrap_or_default();
+                // cabeçalho local maior que a folga prevista: busca a entrada no tamanho exato
+                let need = if buf.len() >= 30 { 30 + u16le(buf, 26) as u64 + u16le(buf, 28) as u64 + e.comp_size } else { 0 };
+                let data = if need > buf.len() as u64 && e.local_offset + need <= total {
+                    decode(e, &range_retry(net, url, e.local_offset, e.local_offset + need, None).await?)?
+                } else {
+                    decode(e, buf)?
+                };
                 save(e, data)?;
                 prog.file_done();
             }
-            Ok(())
+            anyhow::Ok(())
         })
-        .buffer_unordered(4)
-        .collect()
-        .await;
-    for r in results {
+        .buffer_unordered(4);
+    while let Some(r) = results.next().await {
         r?;
     }
     Ok(())
@@ -328,5 +398,25 @@ mod tests {
         let a = idx.iter().find(|e| e.name == "mods/a.jar").unwrap();
         assert_eq!(a.size, 18 * 500);
         assert!(a.comp_size < a.size, "deflate deveria comprimir");
+    }
+
+    #[test]
+    fn indice_malformado_da_erro_sem_derrubar_o_launcher() {
+        // entrada Zip64 cujo campo extra diz ter valores que não existem
+        let mut cd = vec![0u8; 46];
+        cd[..4].copy_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        cd[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        cd[28..30].copy_from_slice(&1u16.to_le_bytes());
+        cd[30..32].copy_from_slice(&4u16.to_le_bytes());
+        cd.extend_from_slice(b"a");
+        cd.extend_from_slice(&[1, 0, 0, 0]);
+        assert!(parse_index(&cd, 1).is_err());
+        assert!(parse_index(&cd[..46], usize::MAX).is_err());
+        assert!(slice(&cd, u64::MAX, 2).is_err());
+        let e = Entry { name: "a".into(), crc32: 0, comp_size: u64::MAX, size: u64::MAX, method: 8, local_offset: 0, is_dir: false };
+        let mut local = vec![0u8; 40];
+        local[..4].copy_from_slice(&0x0403_4b50u32.to_le_bytes());
+        assert!(decode(&e, &local).is_err());
     }
 }

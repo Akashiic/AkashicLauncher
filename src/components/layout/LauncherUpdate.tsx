@@ -4,6 +4,7 @@ import { ArrowUpCircle, Loader2 } from 'lucide-react'
 import { bridge, type LauncherUpdateInfo } from '@/lib/bridge'
 import { useLaunch } from '@/store/launch'
 import { audio } from '@/audio/AudioManager'
+import { useSettings } from '@/store/settings'
 import { toast } from '@/store/toasts'
 import { cn, EASE } from '@/lib/cn'
 
@@ -15,6 +16,8 @@ const CHECK_EVERY = 6 * 60 * 60 * 1000
  */
 export function LauncherUpdate() {
   const [info, setInfo] = useState<LauncherUpdateInfo | null>(null)
+  const [downloading, setDownloading] = useState(false)
+  // null = o servidor não informou o tamanho
   const [progress, setProgress] = useState<number | null>(null)
   const phase = useLaunch((s) => s.phase)
   const busy = phase !== 'ready'
@@ -30,7 +33,7 @@ export function LauncherUpdate() {
         .catch(() => {})
     const first = window.setTimeout(check, 4000) // depois da abertura, sem competir com ela
     const id = window.setInterval(check, CHECK_EVERY)
-    const off = up.onProgress(({ downloaded, total }) => setProgress(total ? downloaded / total : null))
+    const off = up.onProgress(({ downloaded, total }) => setProgress(total ? Math.min(1, downloaded / total) : null))
     return () => {
       alive = false
       window.clearTimeout(first)
@@ -40,12 +43,15 @@ export function LauncherUpdate() {
   }, [])
 
   const install = () => {
-    if (!bridge.updater || progress !== null) return
-    audio.play('click')
-    setProgress(0)
     const up = bridge.updater
-    up.install().catch((e) => {
-      setProgress(null)
+    if (!up || downloading) return
+    audio.play('click')
+    setDownloading(true)
+    setProgress(null)
+    // o launcher reinicia no fim: grava antes o que estiver pendente
+    const run = useSettings.getState().flush().then(() => up.install())
+    run.catch((e) => {
+      setDownloading(false)
       audio.play('error')
       toast({ kind: 'error', title: 'Atualização do launcher', body: String(e) })
       // prepara de novo para o jogador poder tentar outra vez
@@ -54,7 +60,6 @@ export function LauncherUpdate() {
   }
 
   const show = !!info && !busy
-  const downloading = progress !== null
   return (
     <AnimatePresence>
       {show && (
@@ -75,7 +80,7 @@ export function LauncherUpdate() {
           {downloading && <span className="absolute inset-y-0 left-0 bg-accent/30 transition-[width] duration-200" style={{ width: `${Math.round((progress ?? 0) * 100)}%` }} />}
           <span className="relative flex items-center gap-1.5">
             {downloading ? <Loader2 size={13} className="animate-spin" /> : <ArrowUpCircle size={13} className="text-accent-text" />}
-            {downloading ? `Atualizando o launcher… ${Math.round((progress ?? 0) * 100)}%` : `Launcher ${info.version} disponível · atualizar`}
+            {downloading ? `Atualizando o launcher…${progress === null ? '' : ` ${Math.round(progress * 100)}%`}` : `Launcher ${info.version} disponível · atualizar`}
           </span>
         </motion.button>
       )}

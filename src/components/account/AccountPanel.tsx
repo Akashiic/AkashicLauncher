@@ -32,8 +32,9 @@ export function AccountPanel({ mandatory }: { mandatory: boolean }) {
   const accounts = useSettings((s) => s.settings.accounts)
   const activeId = useSettings((s) => s.settings.activeAccountId)
   const { addAccount, setActiveAccount } = useSettings()
-  // null = navegador (simulação); false = esta build não tem o ID do app da Microsoft
-  const [msReady, setMsReady] = useState<boolean | null>(null)
+  // null = navegador (simulação); false = esta build não tem o ID do app da Microsoft;
+  // undefined = ainda perguntando ao Rust
+  const [msReady, setMsReady] = useState<boolean | null | undefined>(bridge.auth ? undefined : null)
   const [browserUrl, setBrowserUrl] = useState<string | null>(null)
   useEffect(() => {
     void microsoftAvailable().then(setMsReady)
@@ -305,7 +306,7 @@ export function AccountPanel({ mandatory }: { mandatory: boolean }) {
             </>
           )}
         </button>
-        {mode === 'microsoft' && msReady !== true && (
+        {mode === 'microsoft' && (msReady === null || msReady === false) && (
           <span className="flex items-center gap-1 text-[11px] text-subtle">
             <Info size={11} /> {msReady === null ? 'Demonstração: o login Microsoft é simulado.' : 'Login Microsoft em breve nesta versão.'}
           </span>
