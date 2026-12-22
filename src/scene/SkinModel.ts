@@ -68,6 +68,8 @@ export class SkinModel {
   private dragging = false
   private lastX = 0
   walking = true
+  /** Animações desligadas: o boneco fica parado e só gira ao arrastar. */
+  still = false
   private disposed = false
 
   constructor(private canvas: HTMLCanvasElement) {
@@ -173,10 +175,12 @@ export class SkinModel {
     this.last = now
     this.t += dt
     if (!this.dragging) {
-      this.yawVel *= 0.92
-      this.yaw += this.yawVel + dt * 0.35 // giro automático lento
+      // o embalo depende do tempo, não da taxa de quadros do monitor
+      this.yaw += this.yawVel * dt * 60 + (this.still ? 0 : dt * 0.35) // giro automático lento
+      this.yawVel *= Math.exp(-5 * dt)
     }
     this.player.rotation.y = this.yaw
+    if (this.still) this.t = 0
     const swing = this.walking ? Math.sin(this.t * 5) * 0.6 : Math.sin(this.t * 1.4) * 0.04
     const { armR, armL, legR, legL, head } = this.parts
     armR.rotation.x = swing

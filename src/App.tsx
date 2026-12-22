@@ -121,7 +121,7 @@ export default function App() {
         <Background />
         <AnimatePresence mode="wait">
           {!hydrated ? (
-            <motion.div key="boot" exit={{ opacity: 0, scale: 1.05, filter: 'blur(10px)' }} transition={{ duration: 0.6, ease: EASE }} className="relative flex flex-1 items-center justify-center">
+            <motion.div key="boot" exit={{ opacity: 0, scale: 1.05 }} transition={{ duration: 0.6, ease: EASE }} className="relative flex flex-1 items-center justify-center">
               <Logo variant="mark" size={84} pulse />
             </motion.div>
           ) : (

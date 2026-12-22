@@ -62,7 +62,7 @@ export function PerformanceTab() {
   }
 
   return (
-    <div className="space-y-4">
+    <div className="stagger space-y-4">
       <Section title="Alocação de Memória RAM" desc={`Quanta memória o Minecraft pode usar.${systemRam ? ` Seu PC tem ${systemRam} GB.` : ''}`}>
         <div className="flex items-end justify-between">
           <div className="font-display text-[52px] tabular-nums text-accent-strong">
@@ -94,7 +94,7 @@ export function PerformanceTab() {
           />
         </div>
         <AnimatePresence mode="wait">
-          <motion.div key={v.level} initial={{ opacity: 0, y: 6, filter: 'blur(4px)' }} animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }} exit={{ opacity: 0, y: -6 }} transition={{ duration: 0.3, ease: EASE }} className={cn('mt-4 flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed', v.cls)}>
+          <motion.div key={v.level} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: 0.3, ease: EASE }} className={cn('mt-4 flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed', v.cls)}>
             <v.icon size={15} className="mt-px shrink-0" />
             <span>{v.text}</span>
           </motion.div>

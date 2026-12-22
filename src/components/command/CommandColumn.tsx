@@ -35,13 +35,13 @@ function NavItem({ id, label, icon: Icon, badge }: NavEntry) {
         audio.play('tab')
         navigate(id)
       }}
-      className={cn('relative flex h-10 items-center gap-3 rounded-lg px-3 text-left transition-colors duration-300', active ? 'text-fg' : 'text-muted hover:bg-overlay/[0.04] hover:text-fg')}
+      className={cn('group relative flex h-10 items-center gap-3 rounded-lg px-3 text-left transition-colors duration-300', active ? 'text-fg' : 'text-muted hover:bg-overlay/[0.04] hover:text-fg')}
     >
       {active && (
         <motion.span layoutId="nav-active" className="absolute inset-0 rounded-lg bg-brand/55 shadow-[inset_3px_0_0_var(--accent-strong)]" transition={{ type: 'spring', stiffness: 460, damping: 36 }} />
       )}
-      <Icon size={16} className={cn('relative', active && 'text-accent-strong')} />
-      <span className="relative font-display text-[21px]">{label}</span>
+      <Icon size={16} className={cn('relative transition-transform duration-300 ease-out-expo group-hover:scale-110', active && 'text-accent-strong')} />
+      <span className={cn('relative font-display text-[21px] transition-transform duration-300 ease-out-expo', !active && 'group-hover:translate-x-1')}>{label}</span>
       {badge ? (
         <span className="relative ml-auto grid h-5 min-w-5 place-items-center rounded-full border border-accent bg-brand px-1.5 text-[11px] font-semibold text-fg">{badge}</span>
       ) : null}

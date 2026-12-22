@@ -7,7 +7,7 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js'
 import { scenePalette, type ScenePalette } from './palette'
 import { generateIsland, pixelTexture, portalFrame, type Block } from './voxels'
 import { mulberry32 } from './noise'
-import { beamShader, emberShader, fogShader, gradeShader, portalShader, skyShader } from './shaders'
+import { ASSEMBLE_VERTEX, beamShader, emberShader, fogShader, gradeShader, portalShader, shockShader, skyShader } from './shaders'
 
 interface Debris {
   base: THREE.Vector3
@@ -15,6 +15,15 @@ interface Debris {
   spin: THREE.Vector3
   scale: number
 }
+
+/** Duração da ilha se montando na abertura (s). */
+const ASSEMBLE_TIME = 2.6
+/** Quadros por segundo pretendidos: em monitores de 144/240 Hz a cena não precisa gastar mais que isso. */
+const TARGET_FPS = 70
+const COVERED_FPS = 30
+/** Abaixo disso, por mais de 1 s, a cena baixa a própria resolução. */
+const SLOW_FRAME = 1 / 38
+const PIXEL_RATIOS = [1.5, 1, 0.75, 0.6]
 
 /**
  * "O Portal Proibido" — cena 3D em tempo real do fundo do launcher.
@@ -42,6 +51,19 @@ export class PortalScene {
   private diveTarget = 0
   private lastFrameT = 0
   private dt = 0
+  /** Tempo a mais que a energia dá ao portal e às brasas (acelera sem pular). */
+  private rush = 0
+  private emberUniforms!: Record<string, THREE.IUniform>
+  private shockUniforms!: Record<string, THREE.IUniform>
+  private shock!: THREE.Mesh
+  private portal!: THREE.Mesh
+  private shockT = 1
+  private assembleU = { value: 1 }
+  private assembleT = ASSEMBLE_TIME
+  private assembling = false
+  private gentle = false
+  private covered = false
+  private aside = 0
   private debrisMesh!: THREE.InstancedMesh
   private debris: Debris[] = []
 
@@ -56,17 +78,26 @@ export class PortalScene {
   private height = 1
   private time = 0
   private last = 0
+  private lastTick = 0
+  private tick = 0
+  private deltas: number[] = []
+  private slow = 0
+  private lostTimer = 0
+  /** Resolução que este PC aguenta (vale para a próxima montagem da cena também). */
+  private static quality = 0
   private raf = 0
   private running = false
   private disposed = false
   onFirstFrame?: () => void
+  /** O contexto WebGL caiu e o sistema não devolveu: a cena precisa ser recriada. */
+  onLost?: () => void
   private firstFrameDone = false
   private warmed = false
 
   constructor(private canvas: HTMLCanvasElement) {
     this.pal = scenePalette()
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance', alpha: false, stencil: false })
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5))
+    this.renderer.setPixelRatio(this.pixelRatio)
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
     this.renderer.toneMappingExposure = 1.35
     this.renderer.setClearColor(this.pal.bg)
@@ -80,6 +111,7 @@ export class PortalScene {
     this.buildDebris()
     this.buildFog()
     this.buildEmbers()
+    this.buildShock()
 
     this.composer = new EffectComposer(this.renderer)
     this.composer.addPass(new RenderPass(this.scene, this.camera))
@@ -90,6 +122,7 @@ export class PortalScene {
     this.composer.addPass(new OutputPass())
 
     canvas.addEventListener('webglcontextlost', this.onContextLost)
+    canvas.addEventListener('webglcontextrestored', this.onContextRestored)
   }
 
   /* ------------------------------------------------------------------ */
@@ -141,6 +174,22 @@ export class PortalScene {
     this.scene.add(abyss)
   }
 
+  /** Blocos que sobem do abismo na abertura: a animação roda toda na placa de vídeo. */
+  private assembles(mesh: THREE.InstancedMesh, delay: (i: number) => number) {
+    const d = new Float32Array(mesh.count)
+    for (let i = 0; i < d.length; i++) d[i] = Math.min(1, Math.max(0, delay(i)))
+    mesh.geometry.setAttribute('aDelay', new THREE.InstancedBufferAttribute(d, 1))
+    mesh.frustumCulled = false // durante a montagem os blocos estão fora da caixa calculada
+    const mat = mesh.material as THREE.MeshStandardMaterial
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uAssemble = this.assembleU
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nuniform float uAssemble;\nattribute float aDelay;')
+        .replace('#include <begin_vertex>', `#include <begin_vertex>\n${ASSEMBLE_VERTEX}`)
+    }
+    return mesh
+  }
+
   private instanced(blocks: Block[], material: THREE.Material, color: (b: Block, i: number) => THREE.Color) {
     const geo = new THREE.BoxGeometry(1, 1, 1)
     const mesh = new THREE.InstancedMesh(geo, material, blocks.length)
@@ -174,7 +223,9 @@ export class PortalScene {
       const h = (b.y - minY) / span // mais escuro embaixo
       return tint(p.stoneDark, p.stoneLight, 0.2 + h * 0.55 + rnd() * 0.3)
     })
-    this.scene.add(groundMesh)
+    // de baixo para cima e do meio para fora
+    const order = (b: Block) => ((b.y - minY) / span) * 0.5 + (Math.hypot(b.x, b.z) / 8) * 0.2 + rnd() * 0.1
+    this.scene.add(this.assembles(groundMesh, (i) => order(ground[i])))
 
     const magma = island.blocks.filter((b) => b.kind === 'magma')
     const magmaTex = pixelTexture(21, 0.7)
@@ -186,17 +237,18 @@ export class PortalScene {
       emissiveIntensity: 2.4,
       roughness: 0.8,
     })
-    this.scene.add(this.instanced(magma, magmaMat, () => new THREE.Color(1, 1, 1)))
+    this.scene.add(this.assembles(this.instanced(magma, magmaMat, () => new THREE.Color(1, 1, 1)), (i) => order(magma[i])))
 
     // moldura do portal (obsidiana brilhante reflete a luz do portal)
     const frame = portalFrame(island.topY + 1, 3, 5)
     const obsMat = new THREE.MeshStandardMaterial({ map: pixelTexture(5, 0.3), roughness: 0.35, metalness: 0, emissive: p.brand, emissiveIntensity: 0.55 })
-    this.scene.add(this.instanced(frame.blocks, obsMat, () => tint(p.obsidian, p.stoneDark, rnd() * 0.6)))
+    // a moldura fecha por último, pedra por pedra
+    this.scene.add(this.assembles(this.instanced(frame.blocks, obsMat, () => tint(p.obsidian, p.stoneDark, rnd() * 0.6)), (i) => 0.75 + (i / frame.blocks.length) * 0.25))
     this.portalCenter.copy(frame.center)
 
     // energia do portal
     this.portalUniforms = {
-      uTime: this.time$(),
+      uTime: { value: 0 },
       uIntensity: { value: 1 },
       uPixels: { value: new THREE.Vector2(frame.innerW * 16, frame.innerH * 16) },
       uDeep: { value: p.brand },
@@ -211,9 +263,9 @@ export class PortalScene {
       side: THREE.DoubleSide,
       fog: false,
     })
-    const portal = new THREE.Mesh(new THREE.PlaneGeometry(frame.innerW, frame.innerH), portalMat)
-    portal.position.copy(frame.center)
-    this.scene.add(portal)
+    this.portal = new THREE.Mesh(new THREE.PlaneGeometry(frame.innerW, frame.innerH), portalMat)
+    this.portal.position.copy(frame.center)
+    this.scene.add(this.portal)
 
     this.portalLight.position.copy(frame.center).add(new THREE.Vector3(0, 0, 1.6))
     const back = new THREE.PointLight(p.accent, 60, 18, 1.8)
@@ -332,10 +384,17 @@ export class PortalScene {
     geo.setAttribute('aSpeed', new THREE.BufferAttribute(speed, 1))
     geo.setAttribute('aSize', new THREE.BufferAttribute(size, 1))
     geo.setAttribute('aColor', new THREE.BufferAttribute(col, 3))
+    this.emberUniforms = {
+      uTime: { value: 0 },
+      uHeight: { value: 30 },
+      uPixelRatio: { value: this.renderer.getPixelRatio() },
+      uPull: { value: 0 },
+      uCenter: { value: this.portalCenter },
+    }
     const mat = new THREE.ShaderMaterial({
       vertexShader: emberShader.vertex,
       fragmentShader: emberShader.fragment,
-      uniforms: { uTime: this.time$(), uHeight: { value: 30 }, uPixelRatio: { value: this.renderer.getPixelRatio() } },
+      uniforms: this.emberUniforms,
       transparent: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
@@ -345,13 +404,34 @@ export class PortalScene {
     this.scene.add(pts)
   }
 
+  /** Onda de choque pixelada que sai do portal a cada pulso (clique no JOGAR, abertura). */
+  private buildShock() {
+    this.shockUniforms = { uT: { value: 1 }, uColor: { value: this.pal.accentStrong }, uHot: { value: this.pal.portalHot } }
+    const mat = new THREE.ShaderMaterial({
+      vertexShader: shockShader.vertex,
+      fragmentShader: shockShader.fragment,
+      uniforms: this.shockUniforms,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      fog: false,
+    })
+    this.shock = new THREE.Mesh(new THREE.PlaneGeometry(34, 34), mat)
+    this.shock.position.copy(this.portalCenter).add(new THREE.Vector3(0, 0, 0.6))
+    this.shock.visible = false
+    this.scene.add(this.shock)
+  }
+
   /* ------------------------------------------------------------------ */
   /* Animação                                                            */
   /* ------------------------------------------------------------------ */
 
-  private updateDebris(t: number) {
+  /** `pull` (0..1): os blocos soltos são sugados na direção do portal. */
+  private updateDebris(t: number, pull = 0) {
+    const c = this.portalCenter
     this.debris.forEach((d, i) => {
       this.dummy.position.set(d.base.x + Math.sin(t * 0.1 + d.phase) * 0.6, d.base.y + Math.sin(t * 0.35 + d.phase) * 0.8, d.base.z)
+      if (pull > 0.001) this.dummy.position.lerp(c, pull * 0.45)
       this.dummy.rotation.set(d.spin.x * t + d.phase, d.spin.y * t, d.spin.z * t)
       this.dummy.scale.setScalar(d.scale)
       this.dummy.updateMatrix()
@@ -371,13 +451,16 @@ export class PortalScene {
     const calm = 1 - d
 
     const baseDist = 54
-    const dist = THREE.MathUtils.lerp(baseDist, 9, d)
+    // painel aberto: a câmera chega um pouco mais perto; ao fechar, recua
+    this.aside += ((this.covered ? 1 : 0) - this.aside) * ease(this.dt, 3)
+    const dist = THREE.MathUtils.lerp(baseDist * (1 - this.aside * 0.09), 9, d)
     const halfW = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) * baseDist * aspect
     const shift = -halfW * (aspect > 1.3 ? 0.36 : 0.15)
 
     this.mouseSmooth.lerp(this.mouse, ease(this.dt, 2.8))
-    const mx = this.mouseSmooth.x * calm
-    const my = this.mouseSmooth.y * calm
+    const parallax = this.gentle ? 0 : calm
+    const mx = this.mouseSmooth.x * parallax
+    const my = this.mouseSmooth.y * parallax
     const orbit = (Math.sin(t * 0.045) * 0.12 + mx * 0.05) * calm
 
     const target = new THREE.Vector3(
@@ -408,11 +491,33 @@ export class PortalScene {
     this.energy += (this.energyTarget - this.energy) * ease(this.dt, 3.7)
     this.impulse *= Math.exp(-4.3 * this.dt)
     const e = this.energy + this.impulse
-    this.portalLight.intensity = 220 * flicker * (1 + e * 1.3)
-    this.portalUniforms.uIntensity.value = (0.92 + (flicker - 0.85) * 0.8) * (1 + e * 0.55)
-    this.beamUniforms.uIntensity.value = 0.55 * (1 + e * 1.6)
+    // ilha se montando: o portal só acende quando a moldura fecha
+    if (this.assembling) {
+      this.assembleT = Math.min(ASSEMBLE_TIME, this.assembleT + this.dt)
+      if (this.assembleT >= ASSEMBLE_TIME) {
+        this.assembling = false
+        this.pulse(1.8)
+      }
+    }
+    const built = this.assembleT / ASSEMBLE_TIME
+    this.assembleU.value = built
+    const lit = THREE.MathUtils.smoothstep(built, 0.72, 1)
+    // e abre como uma fenda, do meio para cima e para baixo
+    this.portal.visible = lit > 0
+    this.portal.scale.y = Math.max(0.02, lit)
+    this.portalLight.intensity = 220 * flicker * (1 + e * 1.3) * (0.15 + 0.85 * lit)
+    this.portalUniforms.uIntensity.value = (0.92 + (flicker - 0.85) * 0.8) * (1 + e * 0.55) * lit
+    this.beamUniforms.uIntensity.value = 0.55 * (1 + e * 1.6) * lit
+    // com energia, portal, brasas e blocos aceleram: soma tempo em vez de multiplicar (não pula)
+    this.rush += this.dt * Math.min(e, 2.2) * 1.4
+    this.portalUniforms.uTime.value = t + this.rush
+    this.emberUniforms.uTime.value = t + this.rush * 1.6
+    this.emberUniforms.uPull.value = Math.min(1, Math.max(0, this.energy - 0.3))
+    this.shockT = Math.min(1, this.shockT + this.dt / 1.1)
+    this.shock.visible = this.shockT < 1
+    this.shockUniforms.uT.value = this.shockT
     this.grade.uniforms.uTime.value = t
-    this.updateDebris(t)
+    this.updateDebris(t + this.rush * 0.6, Math.min(1, Math.max(0, this.energy - 1)))
     this.updateCamera(t)
     this.composer.render()
     if (!this.firstFrameDone) {
@@ -423,16 +528,53 @@ export class PortalScene {
 
   private loop = (now: number) => {
     if (!this.running || this.disposed) return
-    const dt = Math.min(0.05, (now - this.last) / 1000)
+    this.raf = requestAnimationFrame(this.loop)
+    // ritmo: desenha 1 a cada N quadros do monitor, sempre em intervalos iguais (sem tremida)
+    this.deltas.push(now - this.lastTick)
+    this.lastTick = now
+    if (this.deltas.length > 24) this.deltas.shift()
+    const sorted = [...this.deltas].sort((a, b) => a - b)
+    const hz = 1000 / Math.max(2, sorted[sorted.length >> 2])
+    const every = Math.max(1, Math.round(hz / (this.covered ? COVERED_FPS : TARGET_FPS)))
+    if (this.tick++ % every) return
+    const dt = Math.min(0.1, (now - this.last) / 1000)
     this.last = now
     this.time += dt
+    this.adapt(dt)
     this.frame(this.time)
-    this.raf = requestAnimationFrame(this.loop)
   }
 
   /* ------------------------------------------------------------------ */
   /* API pública                                                         */
   /* ------------------------------------------------------------------ */
+
+  /** Antes da abertura: os blocos esperam espalhados no abismo. */
+  holdAssembly() {
+    this.assembleT = 0
+    this.assembling = false
+  }
+
+  /** A ilha se monta bloco a bloco. */
+  assemble() {
+    if (this.assembleT === 0) this.assembling = true
+  }
+
+  /** Ilha pronta, sem animação. */
+  finishAssembly() {
+    this.assembling = false
+    this.assembleT = ASSEMBLE_TIME
+  }
+
+  /** Movimento suave: sem mergulho da câmera nem parallax (o Windows pede menos movimento). */
+  setGentle(v: boolean) {
+    this.gentle = v
+    if (v) this.diveTarget = 0
+  }
+
+  /** Um painel cobre a cena: menos quadros por segundo e a câmera mais perto. */
+  setCovered(v: boolean) {
+    this.covered = v
+  }
 
   /** Nível de energia do portal (0 = repouso, ~1 = carregado, >1 = máximo). */
   setEnergy(v: number) {
@@ -441,12 +583,13 @@ export class PortalScene {
 
   /** Mergulho da câmera no portal (0 = enquadramento normal, 1 = dentro do portal). */
   setDive(v: number) {
-    this.diveTarget = Math.min(1, Math.max(0, v))
+    this.diveTarget = this.gentle ? 0 : Math.min(1, Math.max(0, v))
   }
 
   /** Pulso curto de energia (clique no JOGAR). */
   pulse(strength = 1.4) {
     this.impulse = Math.max(this.impulse, strength)
+    if (this.assembleT >= ASSEMBLE_TIME) this.shockT = 0 // sem portal aberto não há onda
   }
 
   /** Posição do mouse normalizada (-1..1). */
@@ -464,6 +607,7 @@ export class PortalScene {
     const pr = this.renderer.getPixelRatio()
     this.bloom.resolution.set(this.width * pr * 0.5, this.height * pr * 0.5)
     this.grade.uniforms.uResolution.value = [this.width * pr, this.height * pr]
+    this.emberUniforms.uPixelRatio.value = pr
     if (!this.running && this.warmed) this.frame(this.time)
   }
 
@@ -520,7 +664,9 @@ export class PortalScene {
   start() {
     if (this.running || this.disposed) return
     this.running = true
-    this.last = performance.now()
+    this.last = this.lastTick = performance.now()
+    this.deltas = []
+    this.slow = 0
     this.raf = requestAnimationFrame(this.loop)
   }
 
@@ -540,15 +686,47 @@ export class PortalScene {
     return this.running
   }
 
+  private get pixelRatio() {
+    return Math.min(window.devicePixelRatio || 1, PIXEL_RATIOS[PortalScene.quality])
+  }
+
+  /** PC sem fôlego: baixa a resolução da cena em vez de engasgar. Não sobe de volta, para não oscilar. */
+  private adapt(dt: number) {
+    if (this.covered || this.assembling) return
+    this.slow = dt > SLOW_FRAME ? this.slow + dt : Math.max(0, this.slow - dt * 2)
+    if (this.slow < 1.2 || PortalScene.quality >= PIXEL_RATIOS.length - 1) return
+    this.slow = 0
+    const before = this.pixelRatio
+    while (PortalScene.quality < PIXEL_RATIOS.length - 1 && this.pixelRatio >= before) PortalScene.quality++
+    this.renderer.setPixelRatio(this.pixelRatio)
+    this.composer.setPixelRatio(this.pixelRatio)
+    this.resize(this.width, this.height)
+  }
+
+  /** Driver reiniciado, PC voltando da suspensão, troca de placa de vídeo... */
   private onContextLost = (e: Event) => {
-    e.preventDefault()
-    this.stop()
+    e.preventDefault() // sem isso o navegador nunca devolve o contexto
+    cancelAnimationFrame(this.raf)
+    window.clearTimeout(this.lostTimer)
+    this.lostTimer = window.setTimeout(() => this.onLost?.(), 5000)
+  }
+
+  /** O three.js reenvia tudo para a placa; aqui só religa a animação (ou o quadro parado). */
+  private onContextRestored = () => {
+    window.clearTimeout(this.lostTimer)
+    if (this.disposed) return
+    if (this.running) {
+      this.running = false
+      this.start()
+    } else if (this.warmed) this.frame(this.time)
   }
 
   dispose() {
     this.disposed = true
     this.stop()
+    window.clearTimeout(this.lostTimer)
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost)
+    this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored)
     this.scene.traverse((o) => {
       const m = o as THREE.Mesh
       m.geometry?.dispose()

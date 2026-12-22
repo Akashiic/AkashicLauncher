@@ -126,9 +126,14 @@ Janela fixa de **1000×620** (no navegador, o app aparece numa moldura do mesmo 
 
 ## Movimento (Fase 3)
 
-- **Abertura** (`Intro.tsx`, ~2,7s): logo, nome e a cena acendendo a partir do portal. Clique/tecla pula; sem abertura no Modo Economia ou com "reduzir movimento".
+- **Níveis** (`lib/motion.ts`, Configurações → Áudio & Visual → Animações): *Automático* (completas, ou **suaves** se o Windows estiver com os efeitos de animação desligados), *Completas* e *Desligadas*. No nível suave tudo continua vivo, menos os movimentos grandes: mergulho da câmera, parallax, clarão forte e a escuridão se abrindo.
+- **Abertura** (`Intro.tsx`, ~2,7s): logo, nome e a ilha se montando bloco a bloco (`PortalScene.assemble()`, animação feita na placa de vídeo) até o portal abrir. Clique/tecla pula; sem abertura no Modo Economia ou com as animações desligadas.
 - **JOGAR ↔ portal** (`store/fx.ts`): hover acende o portal, o clique pulsa, o progresso carrega a energia e, ao abrir o jogo, a câmera mergulha no portal (`setDive`), com clarão (`LaunchFlash.tsx`) e recuo antes de pausar.
-- Slogan revelado letra por letra; JOGAR magnético; Enter joga a partir do Início.
+- Com energia, o portal, as brasas e os blocos soltos aceleram e são puxados para o portal; cada pulso solta uma onda de choque pixelada.
+- Slogan revelado letra por letra; Enter joga a partir do Início.
+- **Barra de tarefas:** o progresso também aparece no ícone do Windows (`src-tauri/src/game/progress.rs`).
+- **Na bandeja ou minimizado** tudo dorme: o Rust avisa com o evento `window:visible` (o WebView2 não avisa a página sozinho) e a classe `asleep` pausa o CSS.
+- Regra para animações novas: só `transform` e `opacity`. `filter: blur()` animado pisca no WebView2, e o framer-motion apaga classes `-translate-*` do mesmo elemento (ponha a posição num elemento de fora).
 
 ## Cena 3D: "O Portal Proibido"
 
@@ -140,7 +145,9 @@ aberração cromática, vinheta e granulado).
 - Código em `src/scene/` (`PortalScene.ts`, `voxels.ts`, `shaders.ts`); cores em `--scene-*` no `tokens.css`.
 - Carregada sob demanda (chunk separado), aparece com fade quando o primeiro quadro fica pronto.
 - Pausa com a janela oculta/minimizada e enquanto o jogo está rodando.
-- Modo Economia ou "reduzir movimento" do sistema: um quadro estático da própria cena.
+- **Ritmo:** no máximo ~70 quadros por segundo em monitores de 120/144/240 Hz (30 com um painel aberto), em intervalos iguais. Se o PC não acompanha, a cena baixa a própria resolução em vez de engasgar.
+- **Placa de vídeo reiniciada** (driver, suspensão, troca de placa): a cena volta sozinha; se o contexto não voltar em 5 s, é recriada.
+- Modo Economia ou animações desligadas: um quadro estático da própria cena.
 - Sem WebGL: cai para o fundo simples (vinheta + brasas 2D).
 - Em dev, `window.__portal` expõe a cena (`renderAt(t)`, `setMouse(x, y)`) para gravar vídeos quadro a quadro.
 

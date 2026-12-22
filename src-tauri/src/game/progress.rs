@@ -9,7 +9,10 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{
+    window::{ProgressBarState, ProgressBarStatus},
+    AppHandle, Emitter, Manager, Runtime,
+};
 
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +126,23 @@ impl Progress {
     }
 }
 
+/// Progresso no ícone da barra de tarefas (Windows) ou do Dock (macOS).
+/// `None` apaga. No Linux isso passa pelo D-Bus do Unity, então fica de fora.
+fn taskbar<R: Runtime>(app: &AppHandle<R>, pct: Option<u64>) {
+    if cfg!(target_os = "linux") {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let status = if pct.is_some() { ProgressBarStatus::Normal } else { ProgressBarStatus::None };
+        let _ = win.set_progress_bar(ProgressBarState { status: Some(status), progress: pct });
+    }
+}
+
+/// Porcentagem inteira para a barra de tarefas (no mínimo 1: com 0 ela some).
+fn taskbar_percent(progress: f64) -> u64 {
+    ((progress * 100.0).round() as u64).clamp(1, 100)
+}
+
 /// Emite o progresso periodicamente até ser parado (ou descartado).
 pub struct Ticker {
     stop: Arc<AtomicBool>,
@@ -136,6 +156,7 @@ impl Ticker {
             let mut last_bytes = 0u64;
             let mut last_t = Instant::now();
             let mut speed = 0.0f64;
+            let mut shown = None;
             while !flag.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(120)).await;
                 // parado durante a espera: um retrato atrasado traria a fase antiga de volta
@@ -154,8 +175,14 @@ impl Ticker {
                 last_bytes = snap.bytes_done;
                 last_t = now;
                 snap.speed = speed;
+                let pct = Some(taskbar_percent(snap.progress));
+                if pct != shown {
+                    taskbar(&app, pct);
+                    shown = pct;
+                }
                 let _ = app.emit("launch:progress", snap);
             }
+            taskbar(&app, None);
         });
         Self { stop }
     }
@@ -164,5 +191,19 @@ impl Ticker {
 impl Drop for Ticker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::taskbar_percent;
+
+    #[test]
+    fn barra_de_tarefas_nunca_some_no_meio() {
+        assert_eq!(taskbar_percent(0.0), 1);
+        assert_eq!(taskbar_percent(0.004), 1);
+        assert_eq!(taskbar_percent(0.5), 50);
+        assert_eq!(taskbar_percent(1.0), 100);
+        assert_eq!(taskbar_percent(1.7), 100);
     }
 }

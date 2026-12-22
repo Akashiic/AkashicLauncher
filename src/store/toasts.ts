@@ -6,11 +6,13 @@ export interface Toast {
   kind: ToastKind
   title: string
   body?: string
+  /** Tempo na tela (a barrinha do aviso mostra quanto falta). */
+  ms: number
 }
 
 interface ToastStore {
   toasts: Toast[]
-  push(t: Omit<Toast, 'id'>, ms?: number): void
+  push(t: Omit<Toast, 'id' | 'ms'>, ms?: number): void
   dismiss(id: number): void
 }
 
@@ -19,7 +21,7 @@ export const useToasts = create<ToastStore>((set, get) => ({
   toasts: [],
   push(t, ms = 3600) {
     const id = ++seq
-    set({ toasts: [...get().toasts.slice(-3), { ...t, id }] })
+    set({ toasts: [...get().toasts.slice(-3), { ...t, id, ms }] })
     window.setTimeout(() => get().dismiss(id), ms)
   },
   dismiss(id) {
@@ -27,4 +29,4 @@ export const useToasts = create<ToastStore>((set, get) => ({
   },
 }))
 
-export const toast = (t: Omit<Toast, 'id'>, ms?: number) => useToasts.getState().push(t, ms)
+export const toast = (t: Omit<Toast, 'id' | 'ms'>, ms?: number) => useToasts.getState().push(t, ms)

@@ -12,9 +12,9 @@ function SaveIndicator() {
     <AnimatePresence>
       {state !== 'idle' && (
         <motion.span
-          initial={{ opacity: 0, y: -4, filter: 'blur(4px)' }}
-          animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
-          exit={{ opacity: 0, y: -4, filter: 'blur(4px)' }}
+          initial={{ opacity: 0, y: -4 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -4 }}
           className={cn('mr-2 flex items-center gap-1.5 text-xs', state === 'error' ? 'text-danger-text' : 'text-muted')}
         >
           {state === 'saving' ? <Loader2 size={12} className="animate-spin" /> : state === 'error' ? <AlertTriangle size={12} /> : <Check size={12} className="text-success" />}

@@ -153,14 +153,12 @@ body {
   opacity: 0;
   pointer-events: none;
   transform: translateX(14px);
-  filter: blur(4px);
-  transition: opacity 0.4s var(--ease), transform 0.4s var(--ease), filter 0.4s var(--ease);
+  transition: opacity 0.4s var(--ease), transform 0.4s var(--ease);
 }
 .step.active {
   opacity: 1;
   pointer-events: auto;
   transform: none;
-  filter: none;
 }
 
 .kicker {
@@ -382,7 +380,6 @@ h1 {
   from {
     opacity: 0;
     transform: translateY(12px);
-    filter: blur(6px);
   }
 }
 @keyframes drift {
@@ -404,10 +401,12 @@ h1 {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation: none !important;
-    transition: none !important;
+  /* Windows com as animações desligadas: fica a versão suave (barra, trocas de tela
+     e o certo no fim), sem o fundo andando. Parar tudo parecia travado. */
+  .art-bg {
+    animation: none;
+  }
+  .step {
+    transform: none;
   }
 }

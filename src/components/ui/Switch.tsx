@@ -1,4 +1,3 @@
-import { motion } from 'framer-motion'
 import { cn } from '@/lib/cn'
 import { audio } from '@/audio/AudioManager'
 
@@ -20,10 +19,10 @@ export function Switch({ checked, onChange, label, disabled }: { checked: boolea
         checked ? 'border-accent bg-brand shadow-glow' : 'border-line bg-track',
       )}
     >
-      <motion.span
-        layout
-        transition={{ type: 'spring', stiffness: 700, damping: 34 }}
-        className={cn('absolute top-1/2 h-[18px] w-[18px] -translate-y-1/2 rounded-full', checked ? 'right-[3px] bg-fg' : 'left-[3px] bg-subtle')}
+      {/* só transform: não mede layout nem perde a centralização */}
+      <span
+        className={cn('switch-thumb absolute left-[3px] top-1/2 h-[18px] w-[18px] rounded-full', checked ? 'bg-fg' : 'bg-subtle')}
+        style={{ transform: `translate(${checked ? 18 : 0}px, -50%)` }}
       />
     </button>
   )

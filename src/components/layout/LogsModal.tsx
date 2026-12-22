@@ -48,9 +48,9 @@ export function LogsModal() {
           <motion.div
             role="dialog"
             aria-label="Logs em tempo real"
-            initial={{ opacity: 0, scale: 0.94, y: 20, filter: 'blur(10px)' }}
-            animate={{ opacity: 1, scale: 1, y: 0, filter: 'blur(0px)' }}
-            exit={{ opacity: 0, scale: 0.96, y: 10, filter: 'blur(6px)' }}
+            initial={{ opacity: 0, scale: 0.94, y: 20 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.96, y: 10 }}
             transition={{ duration: 0.45, ease: EASE }}
             className="panel-raised relative flex h-full max-h-[620px] w-full max-w-4xl flex-col overflow-hidden rounded-3xl shadow-popover"
           >
@@ -100,9 +100,10 @@ export function LogsModal() {
             <div ref={box} onScroll={() => box.current && setFollow(box.current.scrollTop + box.current.clientHeight >= box.current.scrollHeight - 8)} className="flex-1 overflow-y-auto bg-bg px-5 py-4 font-mono text-[11.5px] leading-[1.7]">
               {logs.length === 0 && <div className="text-subtle">Sem logs. Clique em JOGAR para ver a saída do jogo aqui.</div>}
               {logs.map((l, i) => (
-                <motion.div key={i} initial={{ opacity: 0, x: -4 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.2 }} className={cn('whitespace-pre-wrap break-all select-text', levelClass(l))}>
+                // sem animação por linha: com 600 linhas, abrir os logs travava
+                <div key={i} className={cn('whitespace-pre-wrap break-all select-text', levelClass(l))}>
                   {l}
-                </motion.div>
+                </div>
               ))}
             </div>
           </motion.div>
