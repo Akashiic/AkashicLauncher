@@ -412,6 +412,10 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
         .and_then(|w| w.current_monitor().ok().flatten().or_else(|| w.primary_monitor().ok().flatten()))
         .map(|m| (m.size().width, m.size().height))
         .filter(|(w, h)| *w > 0 && *h > 0);
+    let window = launch::Window::from_setting(&req.resolution, monitor);
+    if let Err(e) = launch::set_borderless(&p.instance, window) {
+        log(app, format!("Não deu para ajustar a janela sem bordas: {e:#}"));
+    }
     let cmd = launch::command_line(&launch::Spec {
         java: &java,
         instance: &p.instance,
@@ -423,7 +427,7 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
         access_token: access_token.as_deref(),
         memory_gb: req.memory_gb,
         jvm_args: &req.jvm_args,
-        window: launch::Window::from_setting(&req.resolution, monitor),
+        window,
     });
     log(app, format!("Perfil: {} ({})", req.account.username, req.account.kind));
     log(app, launch::redact(&cmd));

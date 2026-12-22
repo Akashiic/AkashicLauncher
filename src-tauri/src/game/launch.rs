@@ -49,8 +49,8 @@ pub enum Window {
     Default,
     Size(u32, u32),
     Fullscreen,
-    /// sem moldura, do tamanho do monitor
-    Borderless(u32, u32),
+    /// tela cheia numa janela sem moldura (trocar de programa não pisca a tela)
+    Borderless,
 }
 
 impl Window {
@@ -61,10 +61,66 @@ impl Window {
             "1080p" => fit(1920, 1080),
             "720p" => fit(1280, 720),
             "fullscreen" => Self::Fullscreen,
-            "borderless" => monitor.map_or(Self::Fullscreen, |(w, h)| Self::Borderless(w, h)),
+            "borderless" => Self::Borderless,
             _ => Self::Default,
         }
     }
+}
+
+/// Diz ao lwjgl3ify se a tela cheia é uma janela sem moldura ou exclusiva (o `--fullscreen`
+/// é o mesmo para as duas). Nos outros tamanhos a escolha do jogador para o F11 fica como está.
+pub fn set_borderless(instance: &Path, window: Window) -> Result<bool> {
+    let on = match window {
+        Window::Borderless => true,
+        Window::Fullscreen => false,
+        Window::Default | Window::Size(..) => return Ok(false),
+    };
+    let path = instance.join("config").join("lwjgl3ify.cfg");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).context("lendo config/lwjgl3ify.cfg"),
+    };
+    let new = with_borderless(&text, on);
+    if new == text {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(instance.join("config"))?;
+    super::net::write_synced(&path, new.as_bytes()).context("gravando config/lwjgl3ify.cfg")?;
+    Ok(true)
+}
+
+/// Troca (ou inclui) `B:borderless` na seção `window` de um .cfg do Forge.
+fn with_borderless(text: &str, on: bool) -> String {
+    const KEY: &str = "B:borderless=";
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let entry = format!("    {KEY}{on}{eol}");
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut done = false;
+    let mut in_window = false;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim();
+        if !done && in_window && (t.starts_with(KEY) || t == "}") {
+            out.push_str(&entry);
+            done = true;
+            if t.starts_with(KEY) {
+                continue;
+            }
+        }
+        if t == "window {" {
+            in_window = true;
+        } else if t == "}" {
+            in_window = false;
+        }
+        out.push_str(line);
+    }
+    if !done {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push_str(&format!("window {{{eol}{entry}}}{eol}"));
+    }
+    out
 }
 
 /// Extrai os nativos antigos (JInput, Twitch) para a pasta da instância.
@@ -115,9 +171,6 @@ pub fn command_line(s: &Spec) -> Vec<String> {
     }
     // um argumento vazio (espaço sobrando no campo) seria lido como nome da classe
     args.extend(s.jvm_args.iter().map(|a| a.trim()).filter(|a| !a.is_empty()).map(str::to_string));
-    if matches!(s.window, Window::Borderless(..)) {
-        args.push("-Dorg.lwjgl.opengl.Window.undecorated=true".into());
-    }
     // o que o lwjgl3ify pede para o Java 21: classpath, nativos, --add-opens...
     args.extend(s.forge.jvm_args.iter().map(|a| a.replace("${classpath}", &cp).replace("${natives_directory}", &natives)));
     args.push("-Dfml.ignoreInvalidMinecraftCertificates=true".into());
@@ -160,9 +213,9 @@ pub fn command_line(s: &Spec) -> Vec<String> {
     }
     match s.window {
         Window::Default => {}
-        Window::Size(w, h) | Window::Borderless(w, h) => args.extend(["--width".into(), w.to_string(), "--height".into(), h.to_string()]),
+        Window::Size(w, h) => args.extend(["--width".into(), w.to_string(), "--height".into(), h.to_string()]),
         // o FML 1.7.10 lê os argumentos em pares: sem um valor, o próximo se perderia
-        Window::Fullscreen => args.extend(["--fullscreen".into(), "true".into()]),
+        Window::Fullscreen | Window::Borderless => args.extend(["--fullscreen".into(), "true".into()]),
     }
     let mut out = vec![s.java.to_string_lossy().into_owned()];
     out.extend(args);
@@ -520,9 +573,28 @@ mod tests {
     fn resolucao_respeita_o_monitor() {
         assert_eq!(Window::from_setting("1080p", None), Window::Size(1920, 1080));
         assert_eq!(Window::from_setting("1080p", Some((1366, 768))), Window::Size(1366, 768));
-        assert_eq!(Window::from_setting("borderless", Some((2560, 1440))), Window::Borderless(2560, 1440));
-        assert_eq!(Window::from_setting("borderless", None), Window::Fullscreen);
+        assert_eq!(Window::from_setting("borderless", None), Window::Borderless);
         assert_eq!(Window::from_setting("", Some((1, 1))), Window::Default);
+    }
+
+    #[test]
+    fn sem_bordas_vai_para_a_config_do_lwjgl3ify() {
+        let cfg = "# Configuration file\n\ndebug {\n    B:x=false\n}\n\nwindow {\n    # Should...\n    B:borderless=false\n    B:borderlessWindowsCompatibility=true\n}\n";
+        let on = with_borderless(cfg, true);
+        assert_eq!(on, cfg.replace("B:borderless=false", "B:borderless=true"));
+        assert_eq!(with_borderless(&on, false), cfg);
+        // sem a chave, sem a seção, arquivo novo
+        assert_eq!(with_borderless("window {\r\n    B:a=true\r\n}\r\n", true), "window {\r\n    B:a=true\r\n    B:borderless=true\r\n}\r\n");
+        assert_eq!(with_borderless("core {\n}", true), "core {\n}\nwindow {\n    B:borderless=true\n}\n");
+        assert_eq!(with_borderless("", true), "window {\n    B:borderless=true\n}\n");
+
+        let dir = std::env::temp_dir().join(format!("forbidden-borderless-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!set_borderless(&dir, Window::Size(1280, 720)).unwrap() && !dir.exists(), "outros tamanhos não mexem");
+        assert!(set_borderless(&dir, Window::Borderless).unwrap());
+        assert!(!set_borderless(&dir, Window::Borderless).unwrap(), "já estava");
+        assert!(set_borderless(&dir, Window::Fullscreen).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
