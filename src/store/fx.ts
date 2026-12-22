@@ -10,6 +10,11 @@ interface FxStore {
   /** Abertura animada terminou (dispara as entradas da interface). */
   introDone: boolean
   setIntroDone(v: boolean): void
+  /** A abertura começou a revelar a cena (a ilha do portal se monta). */
+  revealed: boolean
+  /** Janela na tela. Na bandeja ou minimizada as animações dormem. */
+  awake: boolean
+  setAwake(v: boolean): void
   setPlayHover(v: boolean): void
   firePulse(): void
 }
@@ -18,7 +23,10 @@ export const useFx = create<FxStore>((set, get) => ({
   playHover: false,
   pulse: 0,
   introDone: false,
-  setIntroDone: (introDone) => set({ introDone }),
+  revealed: false,
+  awake: true,
+  setAwake: (awake) => get().awake !== awake && set({ awake }),
+  setIntroDone: (introDone) => set(introDone ? { introDone, revealed: true } : { introDone }),
   setPlayHover: (playHover) => set({ playHover }),
   firePulse: () => set({ pulse: get().pulse + 1 }),
 }))

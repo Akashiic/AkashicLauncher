@@ -21,14 +21,16 @@ export function Toaster() {
             <motion.div
               key={t.id}
               layout
-              initial={{ opacity: 0, x: 40, scale: 0.95, filter: 'blur(8px)' }}
-              animate={{ opacity: 1, x: 0, scale: 1, filter: 'blur(0px)' }}
-              exit={{ opacity: 0, x: 30, scale: 0.96, filter: 'blur(6px)' }}
+              initial={{ opacity: 0, x: 40, scale: 0.95 }}
+              animate={{ opacity: 1, x: 0, scale: 1 }}
+              exit={{ opacity: 0, x: 30, scale: 0.96 }}
               transition={{ type: 'spring', stiffness: 380, damping: 30 }}
               className="panel-raised pointer-events-auto relative flex gap-3 overflow-hidden rounded-2xl p-3.5 pr-9 shadow-popover"
               role="status"
             >
               <span className={cn('absolute inset-y-0 left-0 w-[3px]', bar)} />
+              {/* quanto falta para o aviso sumir */}
+              <span className={cn('toast-life absolute inset-x-0 bottom-0 h-[2px] origin-left opacity-60', bar)} style={{ animationDuration: `${t.ms}ms` }} aria-hidden />
               <Icon size={18} className={cn('mt-0.5 shrink-0', c)} />
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-fg">{t.title}</div>

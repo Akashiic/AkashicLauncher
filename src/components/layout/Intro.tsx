@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { animate, motion, useMotionTemplate, useMotionValue } from 'framer-motion'
 import { useFx } from '@/store/fx'
 import { useSettings } from '@/store/settings'
-import { systemReducesMotion } from '@/lib/motion'
+import { motionLevel } from '@/lib/motion'
 import { audio } from '@/audio/AudioManager'
 import { Logo } from '@/components/ui/Logo'
 import { EASE } from '@/lib/cn'
@@ -12,19 +12,20 @@ const PORTAL_AT = '68% 36%'
 
 /**
  * Abertura (~2,7s): o logo surge, o nome se revela e a cena acende a partir do
- * portal. Clique ou tecla pula. Sem abertura no Modo Economia / reduzir movimento.
+ * portal enquanto a ilha se monta. Clique ou tecla pula. No nível suave a escuridão
+ * só esmaece; sem abertura no Modo Economia ou com as animações desligadas.
  */
 export function Intro() {
   const setIntroDone = useFx((s) => s.setIntroDone)
   const firePulse = useFx((s) => s.firePulse)
   const eco = useSettings((s) => s.settings.ecoMode)
   const [stage, setStage] = useState<'logo' | 'reveal' | 'done'>('logo')
+  const [soft] = useState(() => motionLevel() === 'soft')
   const hole = useMotionValue(0)
   const mask = useMotionTemplate`radial-gradient(circle at ${PORTAL_AT}, transparent ${hole}%, black calc(${hole}% + 14%))`
 
   useEffect(() => {
-    // a abertura roda antes de ler as configurações: segue o Windows direto
-    if (eco || systemReducesMotion()) {
+    if (eco || motionLevel() === 'off') {
       setStage('done')
       setIntroDone(true)
       return
@@ -32,9 +33,10 @@ export function Intro() {
     let finished = false
     const reveal = () => {
       setStage('reveal')
+      useFx.setState({ revealed: true })
       firePulse()
       audio.play('whoosh')
-      animate(hole, 160, { duration: 1.1, ease: [0.7, 0, 0.2, 1] })
+      if (!soft) animate(hole, 160, { duration: 1.1, ease: [0.7, 0, 0.2, 1] })
     }
     const finish = () => {
       if (finished) return
@@ -66,13 +68,19 @@ export function Intro() {
   if (stage === 'done') return null
 
   return (
-    <motion.div className="absolute inset-0 z-[80] bg-bg" style={stage === 'reveal' ? { maskImage: mask, WebkitMaskImage: mask } : undefined} aria-hidden>
+    <motion.div
+      className="absolute inset-0 z-[80] bg-bg"
+      animate={{ opacity: soft && stage === 'reveal' ? 0 : 1 }}
+      transition={{ duration: 0.9, ease: 'easeInOut' }}
+      style={stage === 'reveal' && !soft ? { maskImage: mask, WebkitMaskImage: mask } : undefined}
+      aria-hidden
+    >
       <motion.div
         className="absolute inset-0 flex flex-col items-center justify-center gap-5"
-        animate={stage === 'reveal' ? { opacity: 0, scale: 1.08, filter: 'blur(10px)' } : { opacity: 1, scale: 1, filter: 'blur(0px)' }}
+        animate={stage === 'reveal' ? { opacity: 0, scale: 1.08 } : { opacity: 1, scale: 1 }}
         transition={{ duration: 0.6, ease: EASE }}
       >
-        <motion.div initial={{ opacity: 0, scale: 0.82, y: 10, filter: 'blur(16px)' }} animate={{ opacity: 1, scale: 1, y: 0, filter: 'blur(0px)' }} transition={{ duration: 1.1, ease: EASE }}>
+        <motion.div initial={{ opacity: 0, scale: 0.82, y: 10 }} animate={{ opacity: 1, scale: 1, y: 0 }} transition={{ duration: 1.1, ease: EASE }}>
           <Logo variant="full" size={340} pulse />
         </motion.div>
         <motion.span

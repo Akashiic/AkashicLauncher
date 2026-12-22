@@ -49,10 +49,10 @@ export function SettingsPage() {
         <AnimatePresence mode="wait">
           <motion.div
             key={tab}
-            initial={{ opacity: 0, x: 12, filter: 'blur(6px)' }}
-            animate={{ opacity: 1, x: 0, filter: 'blur(0px)' }}
-            exit={{ opacity: 0, x: -8, filter: 'blur(4px)' }}
-            transition={{ duration: 0.32, ease: EASE }}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.18, ease: EASE }}
           >
             {tab === 'performance' && <PerformanceTab />}
             {tab === 'game' && <GameTab />}

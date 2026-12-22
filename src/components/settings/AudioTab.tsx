@@ -8,6 +8,9 @@ import { Button } from '@/components/ui/Button'
 import { Section, Row } from './SettingRow'
 import { toast } from '@/store/toasts'
 import { cn } from '@/lib/cn'
+import { Segmented } from '@/components/ui/Segmented'
+import { useSystemReduced } from '@/lib/motion'
+import type { MotionPreference } from '@/store/settings'
 
 const CHANNELS: { key: keyof AudioSettings; label: string; desc: string; icon: typeof Music2; test: () => void }[] = [
   { key: 'master', label: 'Geral', desc: 'Volume mestre de todo o launcher', icon: Volume2, test: () => audio.play('chime') },
@@ -21,10 +24,11 @@ export function AudioTab() {
   const setAudio = useSettings((st) => st.setAudio)
   const update = useSettings((st) => st.update)
   const reset = useSettings((st) => st.reset)
+  const windowsReduces = useSystemReduced()
   const savedPath = useSettings((st) => st.savedPath)
 
   return (
-    <div className="space-y-4">
+    <div className="stagger space-y-4">
       <Section title="Volumes" desc="Cada canal é independente. O ícone silencia só aquele canal.">
         <div className="space-y-5">
           {CHANNELS.map((c) => {
@@ -62,17 +66,34 @@ export function AudioTab() {
       </Section>
 
       <Section title="Estética do launcher">
-        <Row title="Modo Economia de Recursos" desc="Desativa partículas em canvas, parallax e reduz o blur. Ideal para PCs mais fracos.">
+        <Row title="Modo Economia de Recursos" desc="A cena vira uma imagem parada, sem desfoque nem efeitos em loop. Ideal para PCs mais fracos.">
           <div className="flex items-center gap-3">
             <Leaf size={16} className={s.ecoMode ? 'text-success' : 'text-subtle'} />
             <Switch checked={s.ecoMode} label="Modo economia" onChange={(ecoMode) => update({ ecoMode })} />
           </div>
         </Row>
-        <Row title="Seguir as animações do Windows" desc="Com os efeitos de animação desligados no Windows, o launcher também fica sem movimento. Desligue para manter as animações do launcher.">
-          <div className="flex items-center gap-3">
-            <Sparkles size={16} className={s.followSystemMotion ? 'text-subtle' : 'text-accent-strong'} />
-            <Switch checked={s.followSystemMotion} label="Seguir as animações do Windows" onChange={(followSystemMotion) => update({ followSystemMotion })} />
-          </div>
+        <Row
+          title="Animações"
+          desc={
+            s.motion === 'off'
+              ? 'O launcher fica parado.'
+              : s.motion === 'full'
+                ? 'Tudo ligado, mesmo com os efeitos de animação desligados no Windows.'
+                : windowsReduces
+                  ? 'Os efeitos de animação estão desligados no Windows: o launcher usa a versão suave, sem o mergulho da câmera. Escolha Completas para ver tudo.'
+                  : 'Completas. Se você desligar os efeitos de animação no Windows, o launcher passa para a versão suave.'
+          }
+        >
+          <Segmented<MotionPreference>
+            size="sm"
+            value={s.motion}
+            onChange={(motion) => update({ motion })}
+            options={[
+              { value: 'auto', label: 'Automático' },
+              { value: 'full', label: 'Completas', icon: <Sparkles size={12} /> },
+              { value: 'off', label: 'Desligadas' },
+            ]}
+          />
         </Row>
       </Section>
 

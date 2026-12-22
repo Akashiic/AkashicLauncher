@@ -24,9 +24,9 @@ export function Panel({ label, children }: { label: string; children: React.Reac
   return (
     <motion.section
       aria-label={label}
-      initial={{ opacity: 0, x: -28, filter: 'blur(10px)' }}
-      animate={{ opacity: 1, x: 0, filter: 'blur(0px)' }}
-      exit={{ opacity: 0, x: -20, filter: 'blur(8px)', transition: { duration: 0.25 } }}
+      initial={{ opacity: 0, x: -28 }}
+      animate={{ opacity: 1, x: 0 }}
+      exit={{ opacity: 0, x: -20, transition: { duration: 0.25 } }}
       transition={{ duration: 0.45, ease: EASE }}
       className="absolute inset-y-3 left-3 right-3 top-11 flex flex-col overflow-hidden rounded-3xl border border-line bg-surface/80 shadow-popover backdrop-blur-xl [html.eco_&]:bg-surface"
     >

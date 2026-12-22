@@ -17,7 +17,7 @@ const from: Record<Side, { x?: number; y?: number }> = {
   bottom: { y: -4 },
 }
 
-export function Tooltip({ content, side = 'top', children, className, disabled }: { content: React.ReactNode; side?: Side; children: React.ReactNode; className?: string; disabled?: boolean }) {
+export function Tooltip({ content, side = 'top', children, className, disabled, align = 'center' }: { content: React.ReactNode; side?: Side; children: React.ReactNode; className?: string; disabled?: boolean; /** 'end': encosta na direita do botão (perto da borda da coluna) */ align?: 'center' | 'end' }) {
   const [open, setOpen] = useState(false)
   return (
     <span
@@ -30,19 +30,20 @@ export function Tooltip({ content, side = 'top', children, className, disabled }
       {children}
       <AnimatePresence>
         {open && !disabled && (
-          <motion.span
-            role="tooltip"
-            initial={{ opacity: 0, scale: 0.92, filter: 'blur(4px)', ...from[side] }}
-            animate={{ opacity: 1, scale: 1, filter: 'blur(0px)', x: 0, y: 0 }}
-            exit={{ opacity: 0, scale: 0.95, filter: 'blur(2px)', ...from[side] }}
-            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-            className={cn(
-              'panel-raised pointer-events-none absolute z-50 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs text-fg',
-              pos[side],
-            )}
-          >
-            {content}
-          </motion.span>
+          // a posição fica no elemento de fora: o framer-motion escreve o próprio
+          // transform e apagaria o -translate que centraliza
+          <span className={cn('pointer-events-none absolute z-50', align === 'end' && side === 'top' ? 'bottom-full right-0 mb-2' : pos[side])}>
+            <motion.span
+              role="tooltip"
+              initial={{ opacity: 0, scale: 0.92, ...from[side] }}
+              animate={{ opacity: 1, scale: 1, x: 0, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, ...from[side] }}
+              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              className="panel-raised block whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs text-fg"
+            >
+              {content}
+            </motion.span>
+          </span>
         )}
       </AnimatePresence>
     </span>

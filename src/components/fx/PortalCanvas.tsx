@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { motion } from 'framer-motion'
-import { useCalm } from '@/lib/motion'
+import { motionLevel, useMotionLevel } from '@/lib/motion'
 import { useSettings } from '@/store/settings'
 import { useLaunch } from '@/store/launch'
 import { useFx } from '@/store/fx'
+import { useUi } from '@/store/ui'
 import type { PortalScene } from '@/scene/PortalScene'
 
 declare global {
@@ -12,17 +13,23 @@ declare global {
   }
 }
 
+/** A ilha só se monta uma vez por abertura do launcher (não quando a cena é recriada). */
+let assembled = false
+
 /**
- * Monta a cena 3D. Pausa quando a janela está oculta/minimizada ou o jogo está
- * rodando. No Modo Economia (ou com "reduzir movimento") mostra um quadro estático
- * da própria cena.
+ * Monta a cena 3D. Pausa com a janela na bandeja/minimizada ou o jogo rodando.
+ * No Modo Economia (ou com as animações desligadas) mostra um quadro estático da
+ * própria cena. `onLost`: a placa de vídeo caiu e a cena precisa ser recriada.
  */
-export function PortalCanvas({ onUnavailable }: { onUnavailable: () => void }) {
+export function PortalCanvas({ onUnavailable, onLost }: { onUnavailable: () => void; onLost: () => void }) {
   const ref = useRef<HTMLCanvasElement>(null)
   const sceneRef = useRef<PortalScene | null>(null)
   const [visible, setVisible] = useState(false)
+  const [ready, setReady] = useState(false)
   const eco = useSettings((s) => s.settings.ecoMode)
-  const calm = useCalm()
+  const level = useMotionLevel()
+  const awake = useFx((s) => s.awake)
+  const covered = useUi((s) => s.route !== 'home')
   const gameRunning = useLaunch((s) => s.phase === 'running')
 
   // criação / destruição
@@ -40,6 +47,7 @@ export function PortalCanvas({ onUnavailable }: { onUnavailable: () => void }) {
         sceneRef.current = scene
         if (import.meta.env.DEV) window.__portal = scene
         scene.onFirstFrame = () => setVisible(true)
+        scene.onLost = onLost
         await nextFrame()
         await scene.warmup()
         if (cancelled) return
@@ -47,7 +55,7 @@ export function PortalCanvas({ onUnavailable }: { onUnavailable: () => void }) {
         fit()
         ro = new ResizeObserver(fit)
         ro.observe(canvas)
-        window.dispatchEvent(new Event('portal:ready'))
+        setReady(true)
       })
       .catch((e) => {
         if (cancelled) return
@@ -61,7 +69,7 @@ export function PortalCanvas({ onUnavailable }: { onUnavailable: () => void }) {
       sceneRef.current = null
       if (window.__portal) delete window.__portal
     }
-  }, [onUnavailable])
+  }, [onUnavailable, onLost])
 
   // mouse → parallax e luz do cursor
   useEffect(() => {
@@ -77,7 +85,7 @@ export function PortalCanvas({ onUnavailable }: { onUnavailable: () => void }) {
   const pulse = useFx((s) => s.pulse)
   useEffect(() => {
     const s = sceneRef.current
-    if (!s) return
+    if (!s || !ready) return
     const energy =
       phase === 'verifying' || phase === 'downloading' ? 0.5 + progress * 0.7
       : phase === 'launching' ? 1.3 + progress * 0.6
@@ -85,43 +93,51 @@ export function PortalCanvas({ onUnavailable }: { onUnavailable: () => void }) {
       : playHover ? 0.85
       : 0
     s.setEnergy(energy)
+    s.setGentle(level === 'soft')
+    s.setCovered(covered)
     // ao abrir o jogo, a câmera mergulha no portal junto com o progresso
     s.setDive(phase === 'launching' ? 0.2 + progress * 0.8 : 0)
-  }, [phase, progress, playHover])
+  }, [phase, progress, playHover, ready, level, covered])
   useEffect(() => {
     if (pulse) sceneRef.current?.pulse()
   }, [pulse])
 
+  // abertura: os blocos esperam no abismo e a ilha se monta quando a cena é revelada
+  const revealed = useFx((s) => s.revealed)
+  useEffect(() => {
+    const s = sceneRef.current
+    if (!s || !ready || assembled) return
+    if (eco || motionLevel() === 'off') {
+      assembled = true
+      s.finishAssembly()
+    } else if (!revealed) s.holdAssembly()
+    else {
+      assembled = true
+      s.holdAssembly()
+      s.assemble()
+    }
+  }, [ready, revealed, eco])
+
   // rodar, pausar ou congelar
   useEffect(() => {
-    const apply = () => {
-      const s = sceneRef.current
-      if (!s) return
-      const frozen = eco || calm
-      if (frozen) {
-        s.stop()
-        s.renderAt(8, true)
-      } else if (document.hidden) s.stop()
-      else if (gameRunning) {
-        // deixa a câmera recuar do portal antes de pausar
-        s.start()
-        window.clearTimeout(pauseTimer)
-        pauseTimer = window.setTimeout(() => s.stop(), 3200)
-      } else {
-        window.clearTimeout(pauseTimer)
-        s.start()
-      }
+    const s = sceneRef.current
+    if (!s || !ready) return
+    if (eco || level === 'off') {
+      s.stop()
+      s.finishAssembly()
+      s.renderAt(8, true)
+      return
     }
-    let pauseTimer: number | undefined
-    apply()
-    window.addEventListener('portal:ready', apply)
-    document.addEventListener('visibilitychange', apply)
-    return () => {
-      window.removeEventListener('portal:ready', apply)
-      document.removeEventListener('visibilitychange', apply)
-      window.clearTimeout(pauseTimer)
+    if (!awake) {
+      s.stop()
+      return
     }
-  }, [eco, calm, gameRunning])
+    s.start()
+    if (!gameRunning) return
+    // deixa a câmera recuar do portal antes de pausar
+    const t = window.setTimeout(() => s.stop(), 3200)
+    return () => window.clearTimeout(t)
+  }, [ready, eco, level, awake, gameRunning])
 
   return (
     <motion.canvas

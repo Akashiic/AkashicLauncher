@@ -10,6 +10,8 @@ export type Resolution = '1080p' | '720p' | 'fullscreen' | 'borderless'
 export type LaunchBehavior = 'tray' | 'keep' | 'close'
 
 export type AccountType = 'microsoft' | 'offline'
+/** 'auto' = completas, ou suaves quando o Windows está com as animações desligadas. */
+export type MotionPreference = 'auto' | 'full' | 'off'
 export type GpuPreference = 'auto' | 'integrated' | 'dedicated'
 
 /** Perfil de jogador. Tokens da Microsoft NUNCA ficam aqui (na versão real: cofre do sistema, via Rust). */
@@ -34,8 +36,8 @@ export interface Settings {
   launchBehavior: LaunchBehavior
   audio: AudioSettings
   ecoMode: boolean
-  /** Com as animações do Windows desligadas, o launcher também fica parado. */
-  followSystemMotion: boolean
+  /** Animações do launcher (ver src/lib/motion.ts). */
+  motion: MotionPreference
   /** Placa de vídeo do jogo (preferência de gráficos do Windows para o Java do jogo). */
   gpuPreference: GpuPreference
   /** Modo compatibilidade: desliga os mods que exigem OpenGL 3.3 (Angelica, Mirai). */
@@ -65,7 +67,7 @@ export const DEFAULT_SETTINGS: Settings = {
   launchBehavior: 'tray',
   audio: { master: ch(0.8), bgm: ch(0.45), sfx: ch(0.7), sbfx: ch(0.5) },
   ecoMode: false,
-  followSystemMotion: true,
+  motion: 'auto',
   gpuPreference: 'auto',
   compatGpu: false,
   verifyPack: true,
@@ -113,7 +115,7 @@ function merge(raw: unknown): Settings {
     muted: typeof audioIn[k]?.muted === 'boolean' ? audioIn[k]!.muted : d.audio[k].muted,
   })
   // campos que não existem mais (mods opcionais e minimapa de mentira, perfis antigos) não voltam
-  const { optionalMods: _o, minimap: _m, profileId: _p, ...rest } = r as Partial<Settings> & Record<string, unknown>
+  const { optionalMods: _o, minimap: _m, profileId: _p, followSystemMotion, ...rest } = r as Partial<Settings> & Record<string, unknown>
   return {
     ...d,
     ...rest,
@@ -127,7 +129,8 @@ function merge(raw: unknown): Settings {
       : {}),
     modpackVersion: typeof r.modpackVersion === 'string' && /^\d+(\.\d+)*$/.test(r.modpackVersion) ? r.modpackVersion : null,
     accounts: Array.isArray(r.accounts) ? r.accounts.filter(validAccount).map((a) => ({ ...a, skinDataUrl: validSkin(a.skinDataUrl) })) : [],
-    followSystemMotion: typeof r.followSystemMotion === 'boolean' ? r.followSystemMotion : d.followSystemMotion,
+    // versões antigas: "Seguir as animações do Windows" desligado = sempre completas
+    motion: r.motion === 'auto' || r.motion === 'full' || r.motion === 'off' ? r.motion : followSystemMotion === false ? 'full' : 'auto',
     compatGpu: r.compatGpu === true,
     verifyPack: r.verifyPack !== false,
     gpuPreference: r.gpuPreference === 'integrated' || r.gpuPreference === 'dedicated' ? r.gpuPreference : 'auto',

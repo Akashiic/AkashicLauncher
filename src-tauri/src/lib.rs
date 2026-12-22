@@ -15,7 +15,7 @@ use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, Wry,
+    AppHandle, Emitter, Manager, State, WindowEvent, Wry,
 };
 use tauri_plugin_opener::OpenerExt;
 
@@ -31,6 +31,7 @@ fn show_launcher(app: &AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        let _ = app.emit("window:visible", true);
     }
 }
 
@@ -177,6 +178,14 @@ pub fn run() {
         .manage(updater::PendingUpdate::default())
         .manage(game::GameState::default())
         .manage(auth::AuthState::default())
+        // o WebView2 não avisa a página quando a janela é minimizada ou some na bandeja:
+        // a interface pausa a cena 3D e as animações com este evento
+        .on_window_event(|win, event| {
+            if win.label() == "main" && matches!(event, WindowEvent::Focused(_) | WindowEvent::Resized(_)) {
+                let visible = win.is_visible().unwrap_or(true) && !win.is_minimized().unwrap_or(false);
+                let _ = win.app_handle().emit("window:visible", visible);
+            }
+        })
         .setup(|app| {
             // dados na pasta .forbiddenseries (move da pasta antiga, se houver)
             game::migrate_data(app.handle());

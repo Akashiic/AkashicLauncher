@@ -17,9 +17,9 @@ function VolumePopover({ onClose }: { onClose: () => void }) {
   const setAudio = useSettings((s) => s.setAudio)
   return (
     <motion.div
-      initial={{ opacity: 0, y: 8, scale: 0.97, filter: 'blur(6px)' }}
-      animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
-      exit={{ opacity: 0, y: 6, filter: 'blur(4px)' }}
+      initial={{ opacity: 0, y: 8, scale: 0.97 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: 6 }}
       transition={{ duration: 0.28, ease: EASE }}
       className="panel-raised absolute bottom-[calc(100%+10px)] left-0 right-0 z-50 rounded-2xl p-4"
       onKeyDown={(e) => e.key === 'Escape' && onClose()}
@@ -93,7 +93,7 @@ export function UserBar() {
           </span>
         </button>
       </Tooltip>
-      <Tooltip content="Volume" disabled={open}>
+      <Tooltip content="Volume" align="end" disabled={open}>
         <button
           aria-label="Volume"
           aria-expanded={open}
@@ -108,7 +108,7 @@ export function UserBar() {
           {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
         </button>
       </Tooltip>
-      <Tooltip content="Configurações">
+      <Tooltip content="Configurações" align="end">
         <button
           aria-label="Configurações"
           aria-current={route === 'settings' ? 'page' : undefined}

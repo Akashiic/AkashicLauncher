@@ -18,6 +18,8 @@ export interface AkashicBridge {
     /** "Fechar o jogo" clicado no menu da bandeja. */
     onTrayStopGame(cb: () => void): () => void
     onMaximized(cb: (v: boolean) => void): () => void
+    /** A janela apareceu ou sumiu (bandeja, minimizada). O WebView2 não avisa isso sozinho. */
+    onVisible(cb: (visible: boolean) => void): () => void
   }
   settings: {
     load(): Promise<unknown>
@@ -197,6 +199,7 @@ const browserBridge: AkashicBridge = {
     setGameRunning: () => {},
     onTrayStopGame: () => () => {},
     onMaximized: () => () => {},
+    onVisible: () => () => {}, // no navegador basta o visibilitychange
   },
   settings: {
     load: async () => {
@@ -227,6 +230,9 @@ const browserBridge: AkashicBridge = {
 
 function tauriBridge(): AkashicBridge {
   const win = getCurrentWindow()
+  // esconder uma janela que já perdeu o foco (o jogo abriu) não gera evento nativo: avisa daqui
+  const visibleCbs = new Set<(v: boolean) => void>()
+  const visible = (v: boolean) => visibleCbs.forEach((cb) => cb(v))
   const fail = (what: string) => (e: unknown) => console.warn(`[nativo] ${what} falhou:`, e)
   return {
     isDesktop: true,
@@ -235,14 +241,22 @@ function tauriBridge(): AkashicBridge {
       minimize: () => void win.minimize().catch(fail('minimizar')),
       toggleMaximize: () => {}, // janela de tamanho fixo
       close: () => void win.close().catch(fail('fechar')),
-      hide: () => void win.hide().catch(fail('esconder')),
-      show: () => void Promise.all([win.unminimize(), win.show(), win.setFocus()]).catch(fail('mostrar')),
+      hide: () => void win.hide().then(() => visible(false)).catch(fail('esconder')),
+      show: () => (visible(true), void Promise.all([win.unminimize(), win.show(), win.setFocus()]).catch(fail('mostrar'))),
       setGameRunning: (running) => void invoke('set_game_running', { running }).catch(fail('bandeja')),
       onTrayStopGame: (cb) => {
         const off = listen('tray:stop-game', () => cb())
         return () => void off.then((f) => f())
       },
       onMaximized: () => () => {},
+      onVisible: (cb) => {
+        visibleCbs.add(cb)
+        const off = listen<boolean>('window:visible', (e) => cb(e.payload))
+        return () => {
+          visibleCbs.delete(cb)
+          void off.then((f) => f())
+        }
+      },
     },
     settings: {
       load: () => invoke('settings_load'),

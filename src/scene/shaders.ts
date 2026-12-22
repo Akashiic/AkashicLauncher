@@ -123,12 +123,48 @@ export const skyShader = {
   `,
 }
 
-/** Brasas e cinzas subindo (pontos com brilho suave). */
+/**
+ * Montagem da ilha (injetado no material dos blocos): cada bloco sobe do abismo e
+ * encaixa no lugar. Com uAssemble = 1 a posição é exatamente a original.
+ */
+export const ASSEMBLE_VERTEX = /* glsl */ `
+  float aX = clamp((uAssemble - aDelay * 0.62) / 0.38, 0.0, 1.0);
+  float aK = 1.0 - pow(1.0 - aX, 3.0);
+  float aOff = 1.0 - aK;
+  transformed *= mix(0.25, 1.0, aK);
+  transformed += vec3(sin(aDelay * 97.0) * 7.0, -20.0 - fract(aDelay * 31.0) * 10.0, cos(aDelay * 71.0) * 5.0) * aOff;
+`
+
+/** Onda de choque do portal: anel pixelado que cresce e some. */
+export const shockShader = {
+  vertex: /* glsl */ `
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+  `,
+  fragment: /* glsl */ `
+    uniform float uT;
+    uniform vec3 uColor, uHot;
+    varying vec2 vUv;
+    void main() {
+      vec2 uv = (floor(vUv * 136.0) + 0.5) / 136.0; // 4 px por bloco
+      float r = length(uv - 0.5) * 2.0;
+      float k = 1.0 - pow(1.0 - uT, 2.5);
+      float w = mix(0.05, 0.16, k);
+      float ring = smoothstep(k - w, k, r) * (1.0 - smoothstep(k, k + 0.025, r));
+      float a = ring * pow(1.0 - uT, 1.6);
+      gl_FragColor = vec4(mix(uColor, uHot, (1.0 - uT) * ring * 0.6) * a * 1.5, a);
+    }
+  `,
+}
+
+/** Brasas e cinzas subindo (pontos com brilho suave). `uPull` as puxa em espiral para o portal. */
 export const emberShader = {
   vertex: /* glsl */ `
     uniform float uTime;
     uniform float uHeight;
     uniform float uPixelRatio;
+    uniform float uPull;
+    uniform vec3 uCenter;
     attribute float aSeed;
     attribute float aSpeed;
     attribute float aSize;
@@ -142,6 +178,11 @@ export const emberShader = {
       p.y += life * uHeight;
       p.x += sin(t * 0.6 + aSeed * 6.28) * 0.8;
       p.z += cos(t * 0.45 + aSeed * 3.1) * 0.6;
+      vec3 d = p - uCenter;
+      float near = uPull * (1.0 - smoothstep(4.0, 17.0, length(d)));
+      float ang = near * (1.6 + aSeed * 1.4);
+      d.xz = mat2(cos(ang), -sin(ang), sin(ang), cos(ang)) * d.xz;
+      p = uCenter + d * (1.0 - near * 0.6);
       vec4 mv = modelViewMatrix * vec4(p, 1.0);
       gl_Position = projectionMatrix * mv;
       gl_PointSize = aSize * uPixelRatio * (60.0 / -mv.z);

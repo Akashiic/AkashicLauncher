@@ -34,12 +34,7 @@ export function Logo({ variant = 'mark', size = 40, className, glow = true, puls
   return (
     <motion.span className={cn('relative inline-grid shrink-0 place-items-center', className)} style={{ width: w, height: h }}>
       {pulse && (
-        <motion.span
-          className="absolute inset-[15%] rounded-full bg-brand blur-xl"
-          animate={{ opacity: [0.25, 0.65, 0.25] }}
-          transition={{ duration: 3.2, repeat: Infinity, ease: 'easeInOut' }}
-          aria-hidden
-        />
+        <span className="logo-breathe absolute inset-[15%] rounded-full bg-brand blur-xl" aria-hidden />
       )}
       <img
         src={SRC[variant]}

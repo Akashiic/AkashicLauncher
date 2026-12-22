@@ -71,7 +71,7 @@ export function GameTab() {
   ]
 
   return (
-    <div className="space-y-4">
+    <div className="stagger space-y-4">
       <Section title="Resolução da janela" desc="Tamanho com que o Minecraft abre.">
         <div className="grid grid-cols-2 gap-2">
           {RES.map((r) => (

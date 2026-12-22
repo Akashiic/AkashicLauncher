@@ -21,8 +21,8 @@ export function HomeHero() {
   return (
     <motion.div
       initial={{ opacity: 1 }}
-      animate={{ opacity: launching ? 0.15 : 1, filter: launching ? 'blur(4px)' : 'blur(0px)' }}
-      exit={{ opacity: 0, y: 10, filter: 'blur(8px)', transition: { duration: 0.22 } }}
+      animate={{ opacity: launching ? 0.15 : 1 }}
+      exit={{ opacity: 0, y: 10, transition: { duration: 0.22 } }}
       transition={{ duration: 0.8, ease: EASE }}
       className="pointer-events-none absolute bottom-8 left-9 flex flex-col gap-2"
     >

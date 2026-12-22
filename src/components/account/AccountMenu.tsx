@@ -42,9 +42,9 @@ export function AccountMenu({ onClose }: { onClose: () => void }) {
   return (
     <motion.div
       role="menu"
-      initial={{ opacity: 0, y: 8, scale: 0.97, filter: 'blur(6px)' }}
-      animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
-      exit={{ opacity: 0, y: 6, filter: 'blur(4px)' }}
+      initial={{ opacity: 0, y: 8, scale: 0.97 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: 6 }}
       transition={{ duration: 0.28, ease: EASE }}
       className="panel-raised absolute bottom-[calc(100%+10px)] left-0 right-0 z-50 origin-bottom rounded-2xl p-1.5"
     >

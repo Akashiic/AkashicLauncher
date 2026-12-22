@@ -393,6 +393,61 @@ textarea {
   }
 }
 
+/* brilho respirando atrás da marca */
+.logo-breathe {
+  opacity: 0.4;
+  animation: logo-breathe 3.2s ease-in-out infinite;
+}
+@keyframes logo-breathe {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 0.65;
+  }
+}
+
+/* bolinha do switch: passa um pouco do ponto e assenta */
+.switch-thumb {
+  transition:
+    transform 0.32s cubic-bezier(0.34, 1.5, 0.5, 1),
+    background-color 0.3s;
+}
+
+/* seções entrando em cascata (só transform e opacidade, sem ficar com transform no fim) */
+.stagger > * {
+  animation: rise-in 0.5s var(--ease-out-expo) backwards;
+}
+.stagger > :nth-child(2) {
+  animation-delay: 0.05s;
+}
+.stagger > :nth-child(3) {
+  animation-delay: 0.1s;
+}
+.stagger > :nth-child(4) {
+  animation-delay: 0.15s;
+}
+.stagger > :nth-child(n + 5) {
+  animation-delay: 0.2s;
+}
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+}
+
+/* quanto falta para o aviso sumir */
+.toast-life {
+  animation: toast-life linear forwards;
+}
+@keyframes toast-life {
+  to {
+    transform: scaleX(0);
+  }
+}
+
 /* range nativo escondido (acessibilidade do slider customizado) */
 .sr-range {
   position: absolute;
@@ -404,6 +459,7 @@ textarea {
 }
 
 html.eco .shimmer::after,
+html.eco .logo-breathe,
 html.eco .pulse-ring,
 html.eco .progress-stripes,
 html.eco .play-trail path,
@@ -412,7 +468,15 @@ html.eco .play-ember {
   animation: none !important;
 }
 
-/* Modo parado (Windows sem animações; ver src/lib/motion.ts). Só encurtar a
+/* Janela na bandeja ou minimizada: tudo dorme e o jogo fica com a máquina inteira.
+   O aviso continua contando (o tempo dele não para). */
+html.asleep *:not(.toast-life),
+html.asleep *::before,
+html.asleep *::after {
+  animation-play-state: paused !important;
+}
+
+/* Modo parado (Animações: Desligadas; ver src/lib/motion.ts). Só encurtar a
    duração não basta: uma animação infinita de 0,01 ms mostra uma posição
    aleatória a cada quadro, e tudo pisca. Uma volta só e para. */
 html.calm *,
@@ -420,5 +484,9 @@ html.calm *::before,
 html.calm *::after {
   animation-duration: 0.01ms !important;
   animation-iteration-count: 1 !important;
+  animation-delay: 0s !important;
   transition-duration: 0.01ms !important;
+}
+html.calm .toast-life {
+  display: none;
 }

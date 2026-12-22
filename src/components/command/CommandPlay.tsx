@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { AnimatePresence, motion } from 'framer-motion'
+import { AnimatePresence, motion, useSpring, useTransform } from 'framer-motion'
 import { Play, Loader2, Lock, Download } from 'lucide-react'
 import { useLaunch } from '@/store/launch'
 import { useServer } from '@/store/server'
@@ -9,6 +9,8 @@ import { useModpack, useModpackState } from '@/store/modpack'
 import { useSettings } from '@/store/settings'
 import { formatMB } from '@/lib/modpack'
 import { audio } from '@/audio/AudioManager'
+import { bridge } from '@/lib/bridge'
+import { motionLevel } from '@/lib/motion'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { cn, EASE } from '@/lib/cn'
 
@@ -32,6 +34,23 @@ const EMBERS = Array.from({ length: 14 }, (_, i) => ({
   dx: `${((i * 37) % 34) - 17}px`,
   size: i % 3 === 0 ? 5 : 4,
 }))
+
+/**
+ * O Rust manda o progresso a cada 120 ms: uma mola liga os pontos, para a barra e a
+ * porcentagem correrem contínuas. Etapa nova volta ao zero na hora, sem andar para trás.
+ */
+function useSmoothProgress(progress: number) {
+  const value = useSpring(progress * 100, { stiffness: 110, damping: 24 })
+  const last = useRef(progress)
+  useEffect(() => {
+    if (progress < last.current || motionLevel() === 'off') value.jump(progress * 100)
+    else value.set(progress * 100)
+    last.current = progress
+  }, [progress, value])
+  const width = useTransform(value, (v) => `${Math.min(100, Math.max(2, v))}%`)
+  const text = useTransform(value, (v) => `${Math.min(100, Math.max(0, Math.round(v)))}%`)
+  return { width, text }
+}
 
 /** Tamanho do elemento em pixels de layout (não muda com transform), acompanhando redimensionamentos. */
 function useBox<T extends HTMLElement>() {
@@ -104,8 +123,9 @@ export function CommandPlay() {
   const busy = phase === 'verifying' || phase === 'downloading' || phase === 'launching'
   const live = phase === 'running' || phase === 'stopping'
   const hot = (ready && playHover) || busy
-  const pct = Math.round(progress * 100)
+  const smooth = useSmoothProgress(progress)
   const s = SERVER[server]
+  const sep = bridge.isDesktop ? '' : '· '
 
   const view = (() => {
     if (blocked) return { key: 'blocked', label: server === 'maintenance' ? 'MANUTENÇÃO' : 'OFFLINE', right: null, icon: <Lock size={18} /> }
@@ -117,11 +137,11 @@ export function CommandPlay() {
         if (mp.kind === 'update') return { key: 'ready-update', label: 'ATUALIZAR', right: null, icon: <Download size={22} /> }
         return { key: 'ready', label: 'JOGAR', right: null, icon: <Play size={22} fill="currentColor" /> }
       case 'verifying':
-        return { key: 'verifying', label: 'VERIFICANDO', right: `${pct}%`, icon: null }
+        return { key: 'verifying', label: 'VERIFICANDO', right: true, icon: null }
       case 'downloading':
-        return { key: 'downloading', label: installedVersion ? 'ATUALIZANDO' : 'INSTALANDO', right: `${pct}%`, icon: null }
+        return { key: 'downloading', label: installedVersion ? 'ATUALIZANDO' : 'INSTALANDO', right: true, icon: null }
       case 'launching':
-        return { key: 'launching', label: 'ABRINDO O PORTAL', right: `${pct}%`, icon: null }
+        return { key: 'launching', label: 'ABRINDO O PORTAL', right: true, icon: null }
       case 'running':
         return { key: 'running', label: 'EM EXECUÇÃO', right: null, icon: <span className="h-2.5 w-2.5 rounded-full bg-success shadow-glow" /> }
       case 'stopping':
@@ -148,7 +168,8 @@ export function CommandPlay() {
       setPlayHover(false)
       play()
     } else if (phase === 'verifying' || phase === 'downloading') cancel()
-    else if (phase === 'running') {
+    else if (phase === 'running' || phase === 'launching') {
+      // abrindo: também dá para desistir
       audio.play('click')
       stop()
     }
@@ -223,10 +244,11 @@ export function CommandPlay() {
             <AnimatePresence>
               {busy && (
                 <motion.span
-                  initial={{ opacity: 0, width: 0 }}
-                  animate={{ opacity: 1, width: `${Math.max(2, progress * 100)}%` }}
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
                   exit={{ opacity: 0 }}
-                  transition={{ width: { type: 'spring', stiffness: 110, damping: 22 }, opacity: { duration: 0.3 } }}
+                  transition={{ duration: 0.3 }}
+                  style={{ width: smooth.width }}
                   className="progress-stripes absolute inset-y-0 left-0 border-r-[3px] border-accent-strong bg-brand shadow-glow-strong"
                   aria-hidden
                 />
@@ -251,7 +273,7 @@ export function CommandPlay() {
                   )}
                   <span className={cn('font-display', view.key.startsWith('ready') ? (view.key === 'ready' ? 'play-title text-[48px] tracking-[4px]' : 'play-title text-[40px] tracking-[3px]') : view.key === 'launching' ? 'text-[26px]' : 'text-[30px]')}>{view.label}</span>
                 </span>
-                {view.right && <span className="play-title font-display text-[30px] tabular-nums">{view.right}</span>}
+                {view.right && <motion.span className="play-title font-display text-[30px] tabular-nums">{smooth.text}</motion.span>}
               </motion.span>
             </AnimatePresence>
           </span>
@@ -263,12 +285,13 @@ export function CommandPlay() {
       {/* linha de contexto: status do servidor quando parado, progresso/sessão quando ativo */}
       <div className="mt-2 flex h-5 items-center justify-center gap-2 text-xs text-muted">
         {busyLine ? (
-          <span className="truncate" title={busyLine}>
+          <span className="truncate" title={phase === 'launching' ? `${busyLine} · clique no botão para desistir` : busyLine}>
             {busyLine}
           </span>
         ) : (
           <>
-            <Tooltip content="Simular outro estado do servidor (mock)">
+            {/* status de mentira, só para testar a interface no navegador */}
+            {!bridge.isDesktop && <Tooltip content="Simular outro estado do servidor (mock)">
               <button
                 aria-label={`Servidor ${s.label}`}
                 onMouseEnter={() => audio.play('hover')}
@@ -284,12 +307,12 @@ export function CommandPlay() {
                 </span>
                 <span className={cn('font-semibold', s.text)}>{s.label}</span>
               </button>
-            </Tooltip>
+            </Tooltip>}
             {server === 'online' && frozen ? (
-              <span className="truncate text-warning">· verificação do modpack desligada</span>
+              <span className="truncate text-warning">{sep}verificação do modpack desligada</span>
             ) : server === 'online' && (mp.kind === 'update' || mp.kind === 'install') ? (
               <span className="truncate">
-                ·{' '}
+                {sep}
                 <span className="font-semibold text-accent-text">{mp.kind === 'update' ? `TEOF-${mp.installed} → ${mp.latest.tag}` : mp.latest.tag}</span>
                 {plan && plan.to === mp.latest.tag && plan.mode === 'delta'
                   ? ` · ${formatMB(plan.downloadBytes)}`
@@ -299,12 +322,16 @@ export function CommandPlay() {
               </span>
             ) : server === 'online' ? (
               <>
-                <span className="tabular-nums">· {players}/{maxPlayers} jogadores</span>
-                <span className="text-subtle">·</span>
+                {!bridge.isDesktop && (
+                  <>
+                    <span className="tabular-nums">· {players}/{maxPlayers} jogadores</span>
+                    <span className="text-subtle">·</span>
+                  </>
+                )}
                 <kbd className="rounded border border-line bg-overlay/[0.05] px-1.5 font-sans text-[11px] text-muted">Enter ↵</kbd>
               </>
             ) : (
-              <span>· tente em instantes</span>
+              <span>{sep}tente em instantes</span>
             )}
           </>
         )}
