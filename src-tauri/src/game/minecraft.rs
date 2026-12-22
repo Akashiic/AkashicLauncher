@@ -1,6 +1,7 @@
 //! Minecraft 1.7.10 "vanilla": JSON da versão (fixado por SHA-1), client.jar,
-//! bibliotecas, nativos (LWJGL 2.9.1), índice de assets, assets e a configuração
-//! de log da Mojang que corrige o Log4Shell.
+//! índice de assets, assets e a configuração de log da Mojang que corrige o
+//! Log4Shell. As bibliotecas não saem daqui: a lista da Mojang é a do Java 8
+//! (LWJGL 2); no Java 21 vale a do lwjgl3ify (veja forge.rs).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,7 +22,6 @@ struct VersionJson {
     #[serde(rename = "assetIndex")]
     asset_index: AssetIndexRef,
     downloads: Downloads,
-    libraries: Vec<Library>,
     logging: Option<Logging>,
 }
 
@@ -47,8 +47,8 @@ struct Artifact {
 }
 
 #[derive(Deserialize)]
-struct Library {
-    name: String,
+pub struct Library {
+    pub name: String,
     downloads: Option<LibDownloads>,
     natives: Option<HashMap<String, String>>,
     extract: Option<Extract>,
@@ -71,6 +71,8 @@ struct Extract {
 pub struct Rule {
     action: String,
     os: Option<OsRule>,
+    /// recursos opcionais do launcher oficial (modo demo, tamanho da janela...)
+    features: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -136,7 +138,7 @@ pub fn rules_allow(rules: &Option<Vec<Rule>>) -> bool {
     let Some(rules) = rules else { return true };
     let mut allowed = false;
     for r in rules {
-        if os_matches(&r.os) {
+        if r.features.is_none() && os_matches(&r.os) {
             allowed = r.action == "allow";
         }
     }
@@ -151,17 +153,77 @@ pub fn maven_path(name: &str) -> Option<String> {
     Some(format!("{}/{artifact}/{version}/{artifact}-{version}{classifier}.jar", group.replace('.', "/")))
 }
 
-/// Chave para remover duplicadas no classpath (grupo:artefato).
-pub fn lib_key(name: &str) -> String {
-    name.split(':').take(2).collect::<Vec<_>>().join(":")
+pub const MOJANG_LIBS: &str = "https://libraries.minecraft.net/";
+pub const FORGE_MAVEN: &str = "https://maven.minecraftforge.net/";
+const MAVEN_CENTRAL: &str = "https://repo1.maven.org/maven2/";
+const REPOS: [&str; 3] = [MOJANG_LIBS, FORGE_MAVEN, MAVEN_CENTRAL];
+
+/// Bibliotecas de um JSON de versão resolvidas para este sistema.
+#[derive(Default)]
+pub struct Libraries {
+    /// caminhos na ordem do JSON
+    pub classpath: Vec<PathBuf>,
+    /// (jar de nativos, prefixos a não extrair)
+    pub natives: Vec<(PathBuf, Vec<String>)>,
+    pub jobs: Vec<Job>,
+}
+
+/// Nativos do LWJGL 3 para outra arquitetura (o Java do launcher é sempre x64).
+fn other_arch(name: &str) -> bool {
+    let artifact = name.split(':').nth(1).unwrap_or_default();
+    artifact.contains("-natives-") && ["-arm64", "-arm32", "-x86", "-ppc64le"].iter().any(|a| artifact.ends_with(a))
+}
+
+/// Caminho relativo em `libraries/`: o do JSON, o da URL (repositório conhecido) ou o do nome Maven.
+fn library_path(name: &str, a: &Artifact) -> Option<String> {
+    let rel = a
+        .path
+        .clone()
+        .or_else(|| REPOS.iter().find_map(|r| a.url.strip_prefix(r)).map(str::to_string))
+        .or_else(|| maven_path(name))?;
+    // o JSON vem de dentro do modpack: nada pode sair da pasta de bibliotecas
+    let safe = !rel.contains(['\\', ':']) && rel.split('/').all(|p| !p.is_empty() && p != "." && p != "..");
+    safe.then_some(rel)
+}
+
+fn library_job(rel: &str, a: &Artifact, libdir: &Path) -> Job {
+    let mut urls = vec![a.url.clone()];
+    for r in REPOS {
+        let u = format!("{r}{rel}");
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    }
+    Job { urls, path: libdir.join(rel), sha1: vec![a.sha1.clone()], size: Some(a.size) }
+}
+
+/// Separa o que vai para o classpath e o que é extraído como nativo, com os downloads.
+pub fn resolve_libraries<'a>(libs: impl IntoIterator<Item = &'a Library>, libdir: &Path) -> Result<Libraries> {
+    let mut out = Libraries::default();
+    for lib in libs {
+        if !rules_allow(&lib.rules) || other_arch(&lib.name) {
+            continue;
+        }
+        let Some(dl) = &lib.downloads else { continue };
+        let bad = || format!("caminho inválido na biblioteca {}", lib.name);
+        if let Some(map) = &lib.natives {
+            let Some(classifier) = map.get(os_name()) else { continue };
+            let classifier = classifier.replace("${arch}", "64");
+            let Some(a) = dl.classifiers.as_ref().and_then(|c| c.get(&classifier)) else { continue };
+            let job = library_job(&library_path(&format!("{}:{classifier}", lib.name), a).with_context(bad)?, a, libdir);
+            out.natives.push((job.path.clone(), lib.extract.as_ref().map(|e| e.exclude.clone()).unwrap_or_default()));
+            out.jobs.push(job);
+        } else if let Some(a) = &dl.artifact {
+            let job = library_job(&library_path(&lib.name, a).with_context(bad)?, a, libdir);
+            out.classpath.push(job.path.clone());
+            out.jobs.push(job);
+        }
+    }
+    Ok(out)
 }
 
 pub struct Vanilla {
     pub jar: PathBuf,
-    /// (grupo:artefato, caminho)
-    pub classpath: Vec<(String, PathBuf)>,
-    /// (jar de nativos, prefixos a não extrair)
-    pub natives: Vec<(PathBuf, Vec<String>)>,
     pub asset_index: String,
     /// argumento da JVM já com o caminho do XML de log
     pub logging_arg: Option<String>,
@@ -192,28 +254,6 @@ pub async fn plan(net: &Net, prog: &Progress, root: &Path) -> Result<Vanilla> {
     let jar = vdir.join(format!("{VERSION}.jar"));
     jobs.push(Job { urls: vec![v.downloads.client.url.clone()], path: jar.clone(), sha1: vec![v.downloads.client.sha1.clone()], size: Some(v.downloads.client.size) });
 
-    let libdir = root.join("libraries");
-    let mut classpath = Vec::new();
-    let mut natives = Vec::new();
-    for lib in &v.libraries {
-        if !rules_allow(&lib.rules) {
-            continue;
-        }
-        let Some(dl) = &lib.downloads else { continue };
-        if let Some(map) = &lib.natives {
-            let Some(classifier) = map.get(os_name()) else { continue };
-            let classifier = classifier.replace("${arch}", "64");
-            let Some(a) = dl.classifiers.as_ref().and_then(|c| c.get(&classifier)) else { continue };
-            let path = libdir.join(a.path.clone().unwrap_or_else(|| maven_path(&format!("{}:{classifier}", lib.name)).unwrap_or_default()));
-            jobs.push(Job { urls: vec![a.url.clone()], path: path.clone(), sha1: vec![a.sha1.clone()], size: Some(a.size) });
-            natives.push((path, lib.extract.as_ref().map(|e| e.exclude.clone()).unwrap_or_default()));
-        } else if let Some(a) = &dl.artifact {
-            let path = libdir.join(a.path.clone().unwrap_or_else(|| maven_path(&lib.name).unwrap_or_default()));
-            jobs.push(Job { urls: vec![a.url.clone()], path: path.clone(), sha1: vec![a.sha1.clone()], size: Some(a.size) });
-            classpath.push((lib_key(&lib.name), path));
-        }
-    }
-
     // índice de assets (pequeno): baixa agora para saber quais assets faltam
     let assets = root.join("assets");
     let index = Job {
@@ -231,7 +271,7 @@ pub async fn plan(net: &Net, prog: &Progress, root: &Path) -> Result<Vanilla> {
         if !seen.insert(obj.hash.clone()) {
             continue;
         }
-        let sub = &obj.hash[..2];
+        let Some(sub) = obj.hash.get(..2) else { continue };
         jobs.push(Job {
             urls: vec![format!("{RESOURCES}{sub}/{}", obj.hash)],
             path: assets.join("objects").join(sub).join(&obj.hash),
@@ -247,7 +287,7 @@ pub async fn plan(net: &Net, prog: &Progress, root: &Path) -> Result<Vanilla> {
         logging_arg = Some(lc.argument.replace("${path}", &path.to_string_lossy()));
     }
 
-    Ok(Vanilla { jar, classpath, natives, asset_index: v.asset_index.id, logging_arg, jobs })
+    Ok(Vanilla { jar, asset_index: v.asset_index.id, logging_arg, jobs })
 }
 
 #[cfg(test)]
@@ -258,7 +298,6 @@ mod tests {
     fn caminho_maven() {
         assert_eq!(maven_path("net.minecraft:launchwrapper:1.12").unwrap(), "net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar");
         assert_eq!(maven_path("org.lwjgl.lwjgl:lwjgl-platform:2.9.1:natives-windows").unwrap(), "org/lwjgl/lwjgl/lwjgl-platform/2.9.1/lwjgl-platform-2.9.1-natives-windows.jar");
-        assert_eq!(lib_key("com.google.guava:guava:17.0"), "com.google.guava:guava");
     }
 
     #[test]
@@ -268,5 +307,31 @@ mod tests {
         let only_win: Option<Vec<Rule>> = serde_json::from_str(r#"[{"action":"allow","os":{"name":"windows"}}]"#).unwrap();
         assert_eq!(rules_allow(&only_win), os_name() == "windows");
         assert!(rules_allow(&None));
+    }
+
+    #[test]
+    fn bibliotecas_deste_sistema() {
+        let libs: Vec<Library> = serde_json::from_str(
+            r#"[
+            {"name":"lzma:lzma:0.0.1","downloads":{"artifact":{"path":"lzma/lzma/0.0.1/lzma-0.0.1.jar","sha1":"a","size":1,"url":"https://libraries.minecraft.net/lzma/lzma/0.0.1/lzma-0.0.1.jar"}}},
+            {"name":"org.lwjgl:lwjgl-natives-x:3.4.3","downloads":{"artifact":{"sha1":"b","size":2,"url":"https://repo1.maven.org/maven2/org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3-natives-x.jar"}}},
+            {"name":"org.lwjgl:lwjgl-natives-windows-arm64:3.4.3","downloads":{"artifact":{"sha1":"c","size":3,"url":"https://repo1.maven.org/maven2/org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3-natives-windows-arm64.jar"}}},
+            {"name":"a:demo:1","rules":[{"action":"allow","features":{"is_demo_user":true}}],"downloads":{"artifact":{"sha1":"d","size":4,"url":"https://x/y.jar"}}},
+            {"name":"n:n:1","natives":{"linux":"natives-linux","windows":"natives-windows-${arch}","osx":"natives-osx"},"extract":{"exclude":["META-INF/"]},"downloads":{"classifiers":{
+                "natives-linux":{"path":"n/l.jar","sha1":"e","size":5,"url":"https://x/l.jar"},
+                "natives-windows-64":{"path":"n/w.jar","sha1":"e","size":5,"url":"https://x/w.jar"},
+                "natives-osx":{"path":"n/o.jar","sha1":"e","size":5,"url":"https://x/o.jar"}}}}
+        ]"#,
+        )
+        .unwrap();
+        let dir = Path::new("libs");
+        let r = resolve_libraries(&libs, dir).unwrap();
+        assert_eq!(r.classpath, [dir.join("lzma/lzma/0.0.1/lzma-0.0.1.jar"), dir.join("org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3-natives-x.jar")]);
+        assert_eq!(r.natives.len(), 1);
+        assert_eq!(r.natives[0].1, ["META-INF/"]);
+        assert_eq!(r.jobs.len(), 3);
+
+        let bad: Vec<Library> = serde_json::from_str(r#"[{"name":"a:b:1","downloads":{"artifact":{"path":"../../fora.jar","sha1":"a","size":1,"url":"https://x/y.jar"}}}]"#).unwrap();
+        assert!(resolve_libraries(&bad, dir).is_err());
     }
 }

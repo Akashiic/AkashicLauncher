@@ -28,7 +28,9 @@ export function SkinPage() {
 
   useEffect(() => {
     let alive = true
-    void skinSize(current).then((s) => alive && setSize(s))
+    skinSize(current)
+      .then((s) => alive && setSize(s))
+      .catch(() => alive && setSize(null)) // skin salva ilegível
     return () => {
       alive = false
     }
@@ -126,7 +128,10 @@ export function SkinPage() {
             <span className="text-sm font-semibold text-fg">Arraste sua skin aqui ou clique para escolher</span>
             <span className="text-xs text-muted">Arquivo .png · 64×32 ou 64×64</span>
           </button>
-          <input ref={input} type="file" accept="image/png" className="hidden" onChange={(e) => void pick(e.target.files?.[0])} />
+          <input ref={input} type="file" accept="image/png" className="hidden" onChange={(e) => {
+              void pick(e.target.files?.[0])
+              e.target.value = '' // escolher o mesmo arquivo de novo também conta
+            }} />
 
           <div className="flex items-center gap-3 rounded-2xl border border-line bg-bg/50 p-3">
             <img src={current} alt="Textura da skin" className="h-16 w-32 shrink-0 rounded border border-line bg-shade/40 object-contain" style={{ imageRendering: 'pixelated' }} />

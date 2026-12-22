@@ -22,6 +22,7 @@ function setProgress(pct, label) {
 //   reinstall Shift/--setup com algo instalado → boas-vindas com REINSTALAR
 //   update    instalado e mais antigo → atualiza sozinho, abre o launcher e fecha
 let mode = 'install'
+let installing = false
 
 async function init() {
   await listen('setup:progress', (e) => setProgress(e.payload.pct, e.payload.label))
@@ -46,6 +47,8 @@ async function init() {
 }
 
 async function install() {
+  if (installing) return // clique duplo: duas instalações brigariam pelos mesmos arquivos
+  installing = true
   show('progress')
   setProgress(0, 'Preparando os arquivos')
   try {
@@ -60,8 +63,13 @@ async function install() {
     }
     setTimeout(() => show('done'), 500)
   } catch (e) {
+    $('error-title').textContent = mode === 'update' ? 'Não foi possível atualizar' : 'Não foi possível instalar'
     $('error-text').textContent = String(e)
+    // a atualização falhou, mas a versão instalada continua lá: dá para jogar com ela
+    $('open-anyway').hidden = mode !== 'update'
     show('error')
+  } finally {
+    installing = false
   }
 }
 
@@ -69,7 +77,11 @@ async function openLauncher() {
   try {
     await invoke('launch', { path: installedPath })
   } catch (e) {
-    console.warn(e)
+    // fechar em silêncio pareceria que o launcher não funciona
+    $('error-title').textContent = 'Não foi possível abrir'
+    $('error-text').textContent = String(e)
+    show('error')
+    return
   }
   closeWindow()
 }
@@ -81,6 +93,7 @@ function closeWindow() {
 $('install').addEventListener('click', install)
 $('retry').addEventListener('click', install)
 $('open').addEventListener('click', openLauncher)
+$('open-anyway').addEventListener('click', openLauncher)
 $('finish').addEventListener('click', closeWindow)
 $('close').addEventListener('click', closeWindow)
 $('min').addEventListener('click', () => tauri && tauri.window.getCurrentWindow().minimize())

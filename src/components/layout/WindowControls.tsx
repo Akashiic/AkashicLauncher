@@ -1,8 +1,8 @@
 import { AnimatePresence, motion } from 'framer-motion'
-import { Minus, X, Check, Loader2 } from 'lucide-react'
+import { AlertTriangle, Minus, X, Check, Loader2 } from 'lucide-react'
 import { bridge } from '@/lib/bridge'
 import { audio } from '@/audio/AudioManager'
-import { useSettings } from '@/store/settings'
+import { closeLauncher, useSettings } from '@/store/settings'
 import { cn } from '@/lib/cn'
 import { LauncherUpdate } from './LauncherUpdate'
 
@@ -17,7 +17,7 @@ function SaveIndicator() {
           exit={{ opacity: 0, y: -4, filter: 'blur(4px)' }}
           className={cn('mr-2 flex items-center gap-1.5 text-xs', state === 'error' ? 'text-danger-text' : 'text-muted')}
         >
-          {state === 'saving' ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} className="text-success" />}
+          {state === 'saving' ? <Loader2 size={12} className="animate-spin" /> : state === 'error' ? <AlertTriangle size={12} /> : <Check size={12} className="text-success" />}
           {state === 'saving' ? 'Salvando…' : state === 'saved' ? 'Salvo' : 'Erro ao salvar'}
         </motion.span>
       )}
@@ -48,7 +48,7 @@ export function WindowControls() {
         onMouseEnter={() => audio.play('hover')}
         onClick={() => {
           audio.play('click')
-          bridge.window.close()
+          void closeLauncher()
         }}
         className={cn(btn, 'hover:bg-danger hover:text-fg')}
       >

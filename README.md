@@ -146,7 +146,7 @@ aberração cromática, vinheta e granulado).
 
 ## Persistência
 
-- **App desktop:** `settings.json` em `%APPDATA%\.forbiddenseries\` (Linux: `~/.local/share/.forbiddenseries/`), escrita atômica em Rust, debounce de 350 ms. Dados de versões antigas (pasta com o nome do identificador do app) são movidos para lá na primeira abertura.
+- **App desktop:** `settings.json` em `%APPDATA%\.forbiddenseries\` (Linux: `~/.local/share/.forbiddenseries/`), escrita atômica em Rust, debounce de 350 ms; a versão anterior fica em `settings.json.bak` e volta sozinha se o arquivo corromper. Dados de versões antigas (pasta com o nome do identificador do app) são movidos para lá na primeira abertura.
 - **Navegador:** `localStorage["akashic.settings.v1"]`.
 
 Arquivos antigos ou corrompidos são mesclados com os padrões, sem quebrar o app.
@@ -157,11 +157,11 @@ Tudo em `src-tauri/src/game/`; a interface só recebe eventos (`launch:progress`
 
 | Etapa | O que acontece | Arquivo |
 |---|---|---|
-| 1. Java | Zulu 8u512 da Azul no 1º uso, **SHA-256 fixado** no código; extraído em `runtime/zulu-8u512` | `java.rs` |
-| 2. Minecraft 1.7.10 | JSON da versão (SHA-1 fixado), client.jar, bibliotecas, nativos LWJGL 2.9.1, assets (16 downloads paralelos, cada arquivo conferido pelo SHA-1) e o XML de log da Mojang que corrige o **Log4Shell** | `minecraft.rs` |
+| 1. Java | Zulu 21 da Azul no 1º uso, **SHA-256 fixado** no código; extraído em `runtime/zulu-21`. O Java 8 baixado por versões antigas do launcher é apagado | `java.rs` |
+| 2. Minecraft 1.7.10 | JSON da versão (SHA-1 fixado), client.jar, assets (16 downloads paralelos, cada arquivo conferido pelo SHA-1) e o XML de log da Mojang que corrige o **Log4Shell** | `minecraft.rs` |
 | 3. Modpack | 1ª vez: baixa o `.zip` do release mais novo inteiro (com **retomada**, tamanho e SHA-256 do GitHub conferidos) e extrai. Depois: **atualizador incremental** (veja abaixo). **Mantém** `options.txt`, `optionsnf.txt`, `servers.dat`, `saves/` e os mapas do JourneyMap. Aceita o .zip com ou sem uma pasta raiz | `modpack.rs`, `zipremote.rs` |
-| 4. Forge | formato Technic: usa o `bin/modpack.jar` do pack (e o `version.json` dele); sem ele, o Forge 10.13.4.1614 oficial (SHA-1 fixado). Bibliotecas (Scala, LaunchWrapper...) dos repositórios Forge/Mojang, com o Maven Central de reserva | `forge.rs` |
-| 5. Jogo | extrai os nativos, monta o classpath (Forge vence duplicadas), inicia `javaw` sem console, converte o log XML em linhas legíveis, detecta a janela do jogo (vai para a bandeja) e o fechamento (o launcher volta e procura atualizações) | `launch.rs` |
+| 4. Forge | formato Technic: usa o `bin/modpack.jar` do pack (e o `version.json` dele); sem ele, o Forge 10.13.4.1614 oficial (SHA-1 fixado). As bibliotecas (LWJGL 3, RetroFuturaBootstrap, Scala...), as flags e a classe de entrada vêm do perfil que o **lwjgl3ify** do pack traz dentro do .jar; é ele que faz o Forge 1.7.10 abrir no Java 21 | `forge.rs` |
+| 5. Jogo | extrai os nativos, monta o classpath (os patches do lwjgl3ify primeiro), inicia `javaw` sem console, converte o log XML em linhas legíveis, detecta a janela do jogo (vai para a bandeja) e o fechamento (o launcher volta e procura atualizações) | `launch.rs` |
 
 ### Atualizador do modpack
 
@@ -188,13 +188,16 @@ O launcher **não vem com modpack nenhum**: o primeiro JOGAR instala a versão m
 - **Status do servidor:** clique na pílula "Online" para alternar entre Online / Manutenção / Offline (bloqueia o botão JOGAR).
 - **Logs:** botão de terminal na Action Bar ou em Configurações → Jogo & Vídeo.
 
-## Java (Azul Zulu 8u512)
+## Java 21 (Azul Zulu)
 
-O launcher usa o próprio Java: **Azul Zulu · Java 8 (1.8.0_512), 64-bit**. Tudo sobre o runtime fica em `src/lib/java.ts` (fonte única).
+O launcher usa **só o Java 21**: Azul Zulu 21.0.13.1, 64-bit. O Java 8 não é mais baixado nem aceito. Tudo sobre o runtime fica em `src/lib/java.ts` (interface) e `src-tauri/src/game/java.rs` (download).
 
-- Padrão: `javaMode: 'bundled'`. Configurações antigas com `'auto'` migram automaticamente para o Zulu.
-- "Usar outro Java (avançado)" (`'custom'`) aceita um caminho próprio; sem caminho, o Zulu continua sendo usado.
-- O Rust baixa o pacote oficial da Azul no primeiro JOGAR (~40 MB) e confere o SHA-256 fixado em `src-tauri/src/game/java.rs` (Windows x64, Linux x64, macOS x64 — no Mac com Apple Silicon roda via Rosetta, porque o LWJGL 2.9.1 não tem nativos ARM). Para mandar o Java dentro do instalador, coloque-o em `runtime/zulu-8u512/` via `bundle.resources`: o launcher usa esse primeiro.
+- **Por que funciona no 1.7.10:** o Forge 1.7.10 puro só abre no Java 8. O modpack traz o mod **lwjgl3ify** (3.x), que troca o LaunchWrapper pelo RetroFuturaBootstrap e o LWJGL 2 pelo LWJGL 3. O launcher lê o perfil de dentro do próprio mod (`src-tauri/src/game/forge.rs`), então as versões sempre combinam com o pack.
+- **log4j:** o log4j do 1.7.10 fecha o jogo no Java 21 quando um mod só queria registrar um erro (em placas com OpenGL 3.1 isso derrubava o TEOF-7.6 no OpenBlocks). O launcher põe uma classe corrigida antes dele no classpath (`src-tauri/src/game/log4j.rs`), sem mexer no .jar original.
+- **O que não abre:** um pack sem o lwjgl3ify 3 ou mais novo. O launcher avisa com uma mensagem clara em vez de abrir e fechar.
+- Padrão: `javaMode: 'bundled'`. Configurações antigas com `'auto'` migram automaticamente.
+- "Usar outro Java (avançado)" (`'custom'`) aceita um caminho próprio, desde que seja Java 21. Com outra versão, o launcher avisa e usa o dele.
+- O Rust baixa o pacote oficial da Azul no primeiro JOGAR e confere o SHA-256 fixado (Windows x64, Linux x64 e macOS x64; no Mac com Apple Silicon roda via Rosetta). Para mandar o Java dentro do instalador, coloque-o em `runtime/zulu-21/` via `bundle.resources`: o launcher usa esse primeiro.
 
 ## Modpack: versões TEOF- do GitHub
 
@@ -219,9 +222,11 @@ Ao abrir o jogo (comportamento padrão "Minimizar para a bandeja"), o launcher s
 
 Campo livre, sem restrição (uma flag por linha). O launcher só **avisa** (ex.: `-Xmx` sobrescrevendo o controle de RAM, dois coletores ao mesmo tempo), nunca bloqueia. Presets em `src/lib/jvm.ts`, com explicação de cada flag:
 
-- **Otimizado (recomendado, padrão):** base oficial da Mojang para Java 8 + `ParallelRefProcEnabled`, `DisableExplicitGC`, `UseStringDeduplication` e as flags do FML.
-- **Vanilla (Mojang):** as flags do launcher oficial para Java 8.
-- **PC fraco:** G1 leve com menos threads (substitui o CMS, obsoleto no Java 8).
+- **Otimizado (recomendado, padrão):** base oficial da Mojang + `ParallelRefProcEnabled`, `DisableExplicitGC`, `UseStringDeduplication` e as flags do FML.
+- **Vanilla (Mojang):** as flags do launcher oficial.
+- **PC fraco:** G1 leve com menos threads (o CMS não existe mais no Java 21).
+
+Flags do Java 8 que não existem mais no 21 (CMS, `MaxPermSize`...) são ignoradas, sem impedir o jogo de abrir. As flags `-XX:` e `-D` que o próprio pack pede em `bin/version.json` também são passadas.
 
 Presets não editados acompanham as flags atuais automaticamente; flags personalizadas nunca são alteradas.
 

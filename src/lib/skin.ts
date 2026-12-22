@@ -29,7 +29,9 @@ export async function readSkinFile(file: File): Promise<SkinInfo> {
   if (file.size > SKIN_MAX_BYTES) throw new Error('Arquivo grande demais (máx. 256 KB).')
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const r = new FileReader()
-    r.onload = () => resolve(String(r.result))
+    // sem extensão registrada no Windows o tipo vem vazio, e a skin salva seria
+    // descartada na próxima abertura (validSkin exige image/png)
+    r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, 'data:image/png;base64,'))
     r.onerror = () => reject(new Error('Falha ao ler o arquivo.'))
     r.readAsDataURL(file)
   })

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Atualiza a versão do launcher nos três lugares que precisam bater:
-// package.json, src-tauri/tauri.conf.json e src-tauri/Cargo.toml (+ Cargo.lock).
+// Atualiza a versão do launcher nos lugares que precisam bater:
+// package.json (+ package-lock.json), src-tauri/tauri.conf.json e src-tauri/Cargo.toml (+ Cargo.lock).
 // Uso: npm run release 0.2.0
 import { readFileSync, writeFileSync } from 'node:fs'
 
@@ -16,6 +16,10 @@ const json = (file, edit) => {
   writeFileSync(file, JSON.stringify(data, null, 2) + '\n')
 }
 json('package.json', (d) => (d.version = v))
+json('package-lock.json', (d) => {
+  d.version = v
+  if (d.packages?.['']) d.packages[''].version = v
+})
 json('src-tauri/tauri.conf.json', (d) => (d.version = v))
 
 const cargo = readFileSync('src-tauri/Cargo.toml', 'utf8').replace(/^version = ".*"$/m, `version = "${v}"`)

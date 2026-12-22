@@ -1,6 +1,6 @@
 //! Cofre das sessões Microsoft: refresh token e token do Minecraft de cada conta.
 //!
-//! Fica em `.forbiddenseries/launcher/accounts.dat`, nunca no settings.json.
+//! Fica em `.forbiddenseries/accounts.dat`, nunca no settings.json.
 //! No Windows o conteúdo é cifrado com o DPAPI (CryptProtectData), preso à conta
 //! do Windows de quem usa o PC: copiar o arquivo para outra máquina ou outro
 //! usuário não revela nada. O Gerenciador de Credenciais não serve aqui porque
@@ -38,6 +38,12 @@ struct Data {
     accounts: HashMap<String, Session>,
 }
 
+/// Ler, mudar e gravar é uma operação só: duas ao mesmo tempo perderiam uma conta.
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct Vault {
     file: PathBuf,
 }
@@ -52,16 +58,30 @@ impl Vault {
         Self { file: dir.join("accounts.dat") }
     }
 
-    fn load(&self) -> Data {
-        let Ok(raw) = std::fs::read(&self.file) else { return Data::default() };
-        match unprotect(&raw).and_then(|plain| Ok(serde_json::from_slice::<Data>(&plain)?)) {
+    /// Erro = o cofre existe mas não deu para ler agora: gravar por cima apagaria as
+    /// outras contas.
+    fn load(&self) -> Result<Data> {
+        let mut tries = 0;
+        let raw = loop {
+            match std::fs::read(&self.file) {
+                Ok(b) => break b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Data::default()),
+                Err(e) if tries >= 5 => return Err(e).with_context(|| format!("lendo {}", self.file.display())),
+                // antivírus e backup em nuvem travam o arquivo por um instante
+                Err(_) => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+            }
+        };
+        Ok(match unprotect(&raw).and_then(|plain| Ok(serde_json::from_slice::<Data>(&plain)?)) {
             Ok(d) => d,
             Err(e) => {
                 // arquivo de outro usuário do Windows ou corrompido: começa do zero (pede login de novo)
                 eprintln!("[contas] cofre ilegível, ignorado: {e:#}");
                 Data::default()
             }
-        }
+        })
     }
 
     fn save(&self, data: &Data) -> Result<()> {
@@ -75,18 +95,32 @@ impl Vault {
     }
 
     pub fn get(&self, uuid: &str) -> Option<Session> {
-        self.load().accounts.get(&key(uuid)).cloned()
+        let _one = lock();
+        self.load().ok()?.accounts.get(&key(uuid)).cloned()
+    }
+
+    /// Atualiza uma conta que já está no cofre. `false` = o jogador saiu dela enquanto
+    /// a sessão era renovada (não pode voltar sozinha).
+    pub fn renew(&self, uuid: &str, session: Session) -> Result<bool> {
+        let _one = lock();
+        let mut d = self.load()?;
+        let Some(slot) = d.accounts.get_mut(&key(uuid)) else { return Ok(false) };
+        *slot = session;
+        self.save(&d)?;
+        Ok(true)
     }
 
     pub fn put(&self, uuid: &str, session: Session) -> Result<()> {
-        let mut d = self.load();
+        let _one = lock();
+        let mut d = self.load()?;
         d.version = 1;
         d.accounts.insert(key(uuid), session);
         self.save(&d)
     }
 
     pub fn remove(&self, uuid: &str) -> Result<()> {
-        let mut d = self.load();
+        let _one = lock();
+        let mut d = self.load()?;
         if d.accounts.remove(&key(uuid)).is_some() {
             self.save(&d)?;
         }
@@ -100,12 +134,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
     f.write_all(bytes)?;
-    Ok(())
+    Ok(f.sync_all()?)
 }
 
 #[cfg(not(unix))]
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    Ok(std::fs::write(path, bytes)?)
+    Ok(crate::game::net::write_synced(path, bytes)?)
 }
 
 #[cfg(windows)]
@@ -211,6 +245,20 @@ mod tests {
         assert_eq!(v.get("11111111222233334444555555555555").unwrap().username, "Outro");
         // a depuração nunca mostra tokens
         assert!(!format!("{:?}", session("x")).contains("M.R3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renovar_nao_traz_de_volta_uma_conta_removida() {
+        let dir = std::env::temp_dir().join(format!("forbidden-cofre-renova-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = Vault::at(&dir);
+        v.put("abc", session("Antigo")).unwrap();
+        assert!(v.renew("abc", session("Novo")).unwrap());
+        assert_eq!(v.get("abc").unwrap().username, "Novo");
+        v.remove("abc").unwrap();
+        assert!(!v.renew("abc", session("Novo")).unwrap());
+        assert!(v.get("abc").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

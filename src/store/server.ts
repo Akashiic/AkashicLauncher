@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { bridge } from '@/lib/bridge'
 
 export type ServerState = 'online' | 'maintenance' | 'offline'
 
@@ -13,7 +14,10 @@ interface ServerStore {
   cycleState(): void
 }
 
-/** Mock reativo de status do servidor — substitua por um ping real (SLP 1.7) depois. */
+/**
+ * Mock reativo de status do servidor — substitua por um ping real (SLP 1.7) depois.
+ * No app ele fica parado em "online": um estado inventado não pode bloquear o JOGAR.
+ */
 export const useServer = create<ServerStore>((set, get) => ({
   state: 'online',
   players: 48,
@@ -22,6 +26,7 @@ export const useServer = create<ServerStore>((set, get) => ({
   tps: 19.8,
   history: Array.from({ length: 24 }, (_, i) => 30 + Math.round(Math.sin(i / 3) * 10 + Math.random() * 8)),
   tick() {
+    if (bridge.isDesktop) return
     const s = get()
     if (s.state !== 'online') {
       set({ players: 0, ping: 0, tps: 0 })
@@ -34,6 +39,7 @@ export const useServer = create<ServerStore>((set, get) => ({
     set({ players, ping, tps, history: [...s.history.slice(1), players] })
   },
   cycleState() {
+    if (bridge.isDesktop) return
     const order: ServerState[] = ['online', 'maintenance', 'offline']
     const next = order[(order.indexOf(get().state) + 1) % order.length]
     set({ state: next, ...(next === 'online' ? { players: 41, ping: 26, tps: 19.9 } : { players: 0, ping: 0, tps: 0 }) })

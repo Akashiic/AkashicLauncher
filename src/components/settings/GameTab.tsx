@@ -59,11 +59,14 @@ export function GameTab() {
     {
       icon: FolderOpen,
       label: 'Abrir pasta do modpack',
-      sub: '.minecraft',
+      sub: 'mods, saves, config',
       run: async () => {
         audio.play('click')
-        const dir = await bridge.shell.openGameDir()
-        toast({ kind: 'info', title: 'Pasta do modpack', body: dir })
+        try {
+          toast({ kind: 'info', title: 'Pasta do modpack', body: await bridge.shell.openGameDir() })
+        } catch (e) {
+          toast({ kind: 'error', title: 'Não deu para abrir a pasta', body: String(e) })
+        }
       },
     },
     { icon: ScrollText, label: 'Ver logs em tempo real', sub: 'latest.log', run: () => (audio.play('open'), setLogsOpen(true)) },
@@ -111,7 +114,18 @@ export function GameTab() {
       <Section title="Ferramentas rápidas">
         <div className="grid grid-cols-3 gap-2">
           {actions.map((a) => (
-            <GlowCard key={a.label} role="button" tabIndex={0} onMouseEnter={() => audio.play('hover')} onClick={a.run} whileTap={{ scale: 0.97 }} className="cursor-pointer p-4">
+            <GlowCard
+              key={a.label}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter' && e.key !== ' ') return
+                e.preventDefault()
+                void a.run()
+              }}
+              onMouseEnter={() => audio.play('hover')}
+              onClick={() => void a.run()}
+              whileTap={{ scale: 0.97 }} className="cursor-pointer p-4">
               <a.icon size={18} className="relative z-[3] text-accent-strong" />
               <div className="relative z-[3] mt-3 text-sm font-semibold text-fg">{a.label}</div>
               <div className="relative z-[3] font-mono text-[11px] text-subtle">{a.sub}</div>

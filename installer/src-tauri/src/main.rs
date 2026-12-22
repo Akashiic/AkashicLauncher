@@ -222,7 +222,10 @@ fn run_install(app: &AppHandle, desktop_shortcut: Option<bool>) -> Result<String
         .raw_arg(format!("/D={}", install_dir().display()))
         .creation_flags(NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("Não deu para iniciar a instalação: {e}"))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Não deu para iniciar a instalação: {e}")
+        })?;
     let mut pct = 15.0;
     let status = loop {
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {

@@ -25,6 +25,8 @@ export interface AkashicBridge {
     path(): Promise<string>
   }
   shell: { openGameDir(): Promise<string>; openExternal(url: string): Promise<void> }
+  /** RAM instalada no PC, em GB (null = o sistema não informa). */
+  systemRamGb(): Promise<number | null>
   /** Núcleo do jogo em Rust (só no app desktop). */
   game?: GameApi
   /** Atualização do próprio launcher (só no app desktop). */
@@ -83,6 +85,8 @@ export interface PlayRequest {
   compatGpu?: boolean
   /** false = não verifica nem repara o modpack */
   verifyPack?: boolean
+  /** como a janela do jogo abre */
+  resolution?: '1080p' | '720p' | 'fullscreen' | 'borderless'
 }
 
 /** Um mod da pasta mods/ do jogo instalado (src-tauri/src/game/modpack.rs). */
@@ -160,7 +164,7 @@ export interface GameEvents {
   'launch:logs': string[]
   'launch:pack-installed': string
   'game:window': null
-  'game:exit': { code: number | null; crashReport: string | null; diagnosis: CrashDiagnosis | null }
+  'game:exit': { code: number | null; /** fechado pelo launcher (botão ou bandeja) */ stopped: boolean; crashReport: string | null; diagnosis: CrashDiagnosis | null }
   'launch:pack-updated': UpdateSummary
   'launch:notice': { kind: 'info' | 'warning' | 'error' | 'success'; title: string; body?: string }
 }
@@ -169,7 +173,8 @@ export interface GameApi {
   play(req: PlayRequest): Promise<void>
   cancel(): Promise<void>
   stop(): Promise<boolean>
-  verify(pack: PackRef | null): Promise<{ checked: number; repaired: number }>
+  /** `damaged`: arquivos com problema que não deu para restaurar agora. */
+  verify(pack: PackRef | null): Promise<{ checked: number; repaired: number; damaged: number }>
   /** O que uma atualização vai baixar (lê só o índice do .zip remoto). */
   plan(pack: PackRef): Promise<UpdateSummary>
   installed(): Promise<string | null>
@@ -223,6 +228,7 @@ const browserBridge: AkashicBridge = {
       window.open(url, '_blank', 'noopener,noreferrer')
     },
   },
+  systemRamGb: async () => null,
 }
 
 function tauriBridge(): AkashicBridge {
@@ -252,6 +258,10 @@ function tauriBridge(): AkashicBridge {
     shell: {
       openGameDir: () => invoke<string>('open_game_dir'),
       openExternal: (url) => invoke<void>('open_external', { url }),
+    },
+    systemRamGb: async () => {
+      const { ramMb } = await invoke<{ ramMb: number | null }>('system_info')
+      return ramMb ? Math.round(ramMb / 1024) : null
     },
     game: {
       play: (req) => invoke<void>('game_play', { req }),

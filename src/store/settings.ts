@@ -2,8 +2,9 @@ import { create } from 'zustand'
 import { JVM_PRESETS, RECOMMENDED_PRESET } from '@/lib/jvm'
 import { bridge } from '@/lib/bridge'
 import { audio, type AudioSettings, type ChannelSettings } from '@/audio/AudioManager'
+import { toast } from '@/store/toasts'
 
-/** 'bundled' = Java 8 Zulu 8u512 incluso no launcher (padrão); 'custom' = caminho escolhido pelo jogador. */
+/** 'bundled' = Java 21 (Zulu) do launcher (padrão); 'custom' = outro Java 21, no caminho escolhido pelo jogador. */
 export type JavaMode = 'bundled' | 'custom'
 export type JvmPreset = 'default' | 'fps' | 'low' | 'custom'
 export type Resolution = '1080p' | '720p' | 'fullscreen' | 'borderless'
@@ -82,6 +83,8 @@ interface SettingsStore {
   saveState: SaveState
   savedPath: string
   hydrate(): Promise<void>
+  /** Grava já o que ainda espera (antes de fechar, esconder ou reiniciar o launcher). */
+  flush(): Promise<void>
   update(patch: Partial<Settings>): void
   setAudio(channel: keyof AudioSettings, patch: Partial<ChannelSettings>): void
   reset(): void
@@ -114,17 +117,25 @@ function merge(raw: unknown): Settings {
   })
   // campos que não existem mais (mods opcionais e minimapa de mentira, perfis antigos) não voltam
   const { optionalMods: _o, minimap: _m, profileId: _p, ...rest } = r as Partial<Settings> & Record<string, unknown>
+  const oneOf = <T extends string>(v: unknown, options: readonly T[], fallback: T): T => (options.includes(v as T) ? (v as T) : fallback)
+  const jvmPreset = oneOf<JvmPreset>(r.jvmPreset, [...(Object.keys(JVM_PRESETS) as JvmPreset[]), 'custom'], typeof r.jvmArgs === 'string' ? 'custom' : d.jvmPreset)
   return {
     ...d,
     ...rest,
     version: 1,
-    memoryGb: Math.min(16, Math.max(2, Number(r.memoryGb) || d.memoryGb)),
+    // inteiro: o Rust recusa "6.5"
+    memoryGb: Math.round(Math.min(16, Math.max(2, Number(r.memoryGb) || d.memoryGb))),
+    javaPath: typeof r.javaPath === 'string' ? r.javaPath : d.javaPath,
+    jvmPreset,
+    jvmArgs: typeof r.jvmArgs === 'string' ? r.jvmArgs : d.jvmArgs,
+    resolution: oneOf(r.resolution, ['1080p', '720p', 'fullscreen', 'borderless'], d.resolution),
+    launchBehavior: oneOf(r.launchBehavior, ['tray', 'keep', 'close'], d.launchBehavior),
+    ecoMode: r.ecoMode === true,
+    activeAccountId: typeof r.activeAccountId === 'string' ? r.activeAccountId : null,
     // versões antigas usavam 'auto' (detectar Java do sistema): migra para o Zulu incluso
     javaMode: r.javaMode === 'custom' ? 'custom' : 'bundled',
     // presets não editados acompanham as flags atuais; flags personalizadas ficam como estão
-    ...(r.jvmPreset && r.jvmPreset !== 'custom' && r.jvmPreset in JVM_PRESETS
-      ? { jvmArgs: JVM_PRESETS[r.jvmPreset as keyof typeof JVM_PRESETS].args }
-      : {}),
+    ...(jvmPreset !== 'custom' ? { jvmArgs: JVM_PRESETS[jvmPreset].args } : {}),
     modpackVersion: typeof r.modpackVersion === 'string' && /^\d+(\.\d+)*$/.test(r.modpackVersion) ? r.modpackVersion : null,
     accounts: Array.isArray(r.accounts) ? r.accounts.filter(validAccount).map((a) => ({ ...a, skinDataUrl: validSkin(a.skinDataUrl) })) : [],
     followSystemMotion: typeof r.followSystemMotion === 'boolean' ? r.followSystemMotion : d.followSystemMotion,
@@ -137,22 +148,32 @@ function merge(raw: unknown): Settings {
 
 let saveTimer: number | undefined
 let savedFlashTimer: number | undefined
+/** O arquivo existe mas não deu para ler: gravar por cima apagaria os perfis. */
+let loadFailed = false
 
 export const useSettings = create<SettingsStore>((set, get) => {
+  const save = async () => {
+    window.clearTimeout(saveTimer)
+    saveTimer = undefined
+    try {
+      const path = await bridge.settings.save(get().settings)
+      if (saveTimer !== undefined) return // já há outra mudança esperando para gravar
+      set({ saveState: 'saved', savedPath: path })
+      window.clearTimeout(savedFlashTimer)
+      savedFlashTimer = window.setTimeout(() => set((s) => (s.saveState === 'saved' ? { saveState: 'idle' } : s)), 1800)
+    } catch (e) {
+      console.error(e)
+      set({ saveState: 'error' })
+    }
+  }
+
   const persist = () => {
+    // antes de ler o arquivo só existem os padrões: gravar apagaria o que está salvo
+    if (!get().hydrated) return
+    if (loadFailed) return set({ saveState: 'error' })
     window.clearTimeout(saveTimer)
     set({ saveState: 'saving' })
-    saveTimer = window.setTimeout(async () => {
-      try {
-        const path = await bridge.settings.save(get().settings)
-        set({ saveState: 'saved', savedPath: path })
-        window.clearTimeout(savedFlashTimer)
-        savedFlashTimer = window.setTimeout(() => set({ saveState: 'idle' }), 1800)
-      } catch (e) {
-        console.error(e)
-        set({ saveState: 'error' })
-      }
-    }, 350)
+    saveTimer = window.setTimeout(() => void save(), 350)
   }
 
   const commit = (settings: Settings) => {
@@ -167,10 +188,18 @@ export const useSettings = create<SettingsStore>((set, get) => {
     hydrated: false,
     saveState: 'idle',
     savedPath: '',
+    async flush() {
+      if (saveTimer !== undefined) await save()
+    },
     async hydrate() {
-      const raw = await bridge.settings.load().catch(() => null)
+      const raw = await bridge.settings.load().catch((e) => {
+        console.error('[configurações]', e)
+        loadFailed = true
+        return null
+      })
       const settings = merge(raw)
-      set({ settings, hydrated: true, savedPath: await bridge.settings.path() })
+      set({ settings, hydrated: true, savedPath: await bridge.settings.path().catch(() => '') })
+      if (loadFailed) toast({ kind: 'error', title: 'Não deu para ler suas configurações', body: 'Seus perfis continuam salvos, mas o arquivo está em uso por outro programa. Feche e abra o launcher de novo; até lá nada é gravado.' }, 12000)
       audio.applySettings(settings.audio)
       document.documentElement.classList.toggle('eco', settings.ecoMode)
     },
@@ -182,9 +211,9 @@ export const useSettings = create<SettingsStore>((set, get) => {
       commit({ ...s, audio: { ...s.audio, [channel]: { ...s.audio[channel], ...patch } } })
     },
     reset() {
-      // restaurar padrões nunca apaga os perfis
-      const { accounts, activeAccountId } = get().settings
-      commit(structuredClone({ ...DEFAULT_SETTINGS, accounts, activeAccountId }))
+      // restaurar padrões nunca apaga os perfis nem esquece o modpack instalado
+      const { accounts, activeAccountId, modpackVersion } = get().settings
+      commit(structuredClone({ ...DEFAULT_SETTINGS, accounts, activeAccountId, modpackVersion }))
     },
     addAccount(a) {
       const s = get().settings
@@ -213,7 +242,13 @@ export const useSettings = create<SettingsStore>((set, get) => {
     },
     setAccountSkin(id, skinDataUrl) {
       const s = get().settings
-      commit({ ...s, accounts: s.accounts.map((a) => (a.id === id ? { ...a, skinDataUrl } : a)) })
+      commit({ ...s, accounts: s.accounts.map((a) => (a.id === id ? { ...a, skinDataUrl: validSkin(skinDataUrl) } : a)) })
     },
   }
 })
+
+/** Fecha o launcher sem perder a última mudança (a gravação espera 350 ms). */
+export async function closeLauncher() {
+  await useSettings.getState().flush()
+  bridge.window.close()
+}

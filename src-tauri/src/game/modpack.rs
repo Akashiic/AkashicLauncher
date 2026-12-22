@@ -20,7 +20,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::net::Net;
+use super::net::{is_network, write_synced, Net};
 use super::progress::Progress;
 use super::zipremote::{self, Entry, RangeUnsupported};
 
@@ -56,6 +56,9 @@ pub struct InstalledPack {
     /// formato antigo (só caminhos), lido para remover arquivos numa atualização
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// SHA-256 do .zip de onde veio: percebe um release republicado com a mesma tag
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 impl InstalledPack {
@@ -98,9 +101,28 @@ fn write_state(instance: &Path, state: &InstalledPack) -> Result<()> {
     let file = state_file(instance);
     std::fs::create_dir_all(file.parent().unwrap())?;
     let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(state)?)?;
+    write_synced(&tmp, &serde_json::to_vec_pretty(state)?)?;
     std::fs::rename(&tmp, &file)?;
     Ok(())
+}
+
+/// CRC-32 do estado gravado: diz se uma atualização chegou a ser concluída.
+fn state_crc(instance: &Path) -> Option<u32> {
+    std::fs::read(state_file(instance)).ok().map(|b| crc32fast::hash(&b))
+}
+
+/// Instalação completa em andamento: o que já estava instalado e o que está sendo
+/// extraído. Se ela for interrompida, a próxima sabe o que limpar.
+#[derive(Serialize, Deserialize, Default)]
+struct Installing {
+    /// arquivos da versão anterior (para manter as configs que o pack não mudou)
+    old: Vec<FileRec>,
+    /// tudo que pode ter ficado na pasta por causa do pack
+    paths: Vec<String>,
+}
+
+fn installing_file(instance: &Path) -> PathBuf {
+    meta_dir(instance).join("installing.json")
 }
 
 /// Caminho relativo seguro (sem `..`, sem raiz) com `/`.
@@ -263,7 +285,7 @@ pub fn list_mods(instance: &Path) -> Vec<ModInfo> {
             if !(lower.ends_with(".jar") || lower.ends_with(".zip")) {
                 continue;
             }
-            let (name, version) = mcmod_info(&path).unwrap_or_else(|| (file.trim_end_matches(".jar").trim_end_matches(".zip").to_string(), None));
+            let (name, version) = mcmod_info(&path).unwrap_or_else(|| (file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_string(), None));
             out.push(ModInfo { file, name, version, enabled });
         }
     }
@@ -284,7 +306,10 @@ fn map_entries(entries: Vec<Entry>) -> Vec<(String, Entry)> {
     let files: Vec<Entry> = entries.into_iter().filter(|e| !e.is_dir).collect();
     let names: Vec<String> = files.iter().filter_map(|e| safe_rel(&e.name)).collect();
     let prefix = pack_root(&names);
-    files
+    // caminho repetido dentro do .zip: vale a última entrada (como ao extrair)
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<(String, Entry)> = Vec::new();
+    let mapped = files
         .into_iter()
         .filter_map(|e| {
             let rel = safe_rel(&e.name).filter(|r| !is_junk(r))?;
@@ -293,8 +318,17 @@ fn map_entries(entries: Vec<Entry>) -> Vec<(String, Entry)> {
                 None => rel,
             };
             (!rel.is_empty()).then_some((rel, e))
-        })
-        .collect()
+        });
+    for (rel, e) in mapped {
+        match index.get(&rel) {
+            Some(&i) => out[i].1 = e,
+            None => {
+                index.insert(rel.clone(), out.len());
+                out.push((rel, e));
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -371,16 +405,28 @@ pub fn damaged(instance: &Path, state: &InstalledPack, deep: bool) -> Vec<String
 }
 
 /// Decide como chegar à versão `pack` (sem baixar nada além do índice do .zip).
+///
+/// Só lê: a interface chama isto a qualquer hora para mostrar o tamanho da próxima
+/// atualização, inclusive com um JOGAR em andamento. Quem vai aplicar o plano chama
+/// `recover` antes.
 pub async fn plan(net: &Net, instance: &Path, pack: &PackInfo, deep: bool) -> Result<Plan> {
-    recover(instance);
     let state = installed(instance);
     let from = state.as_ref().map(|s| s.tag.clone());
-    let same = from.as_deref() == Some(pack.tag.as_str());
+    // mesma tag com outro conteúdo (release republicado) é uma atualização
+    let republished = state.as_ref().is_some_and(|s| matches!((&s.sha256, &pack.sha256), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)));
+    let same = from.as_deref() == Some(pack.tag.as_str()) && !republished;
     // sem estado ou instalado com uma regra antiga de pastas: reinstala do zero
     let Some(state) = state.filter(|s| !s.entries.is_empty() && s.layout >= LAYOUT) else {
         return Ok(full_plan(pack, from));
     };
-    let broken: HashSet<String> = damaged(instance, &state, deep).into_iter().collect();
+    // conferir centenas de MB não pode parar o progresso nem o cancelamento
+    let dir = instance.to_owned();
+    let (state, broken) = tokio::task::spawn_blocking(move || {
+        let broken: HashSet<String> = damaged(&dir, &state, deep).into_iter().collect();
+        (state, broken)
+    })
+    .await?;
+    net.check()?;
     if same && broken.is_empty() {
         return Ok(Plan {
             mode: Mode::None,
@@ -395,9 +441,10 @@ pub async fn plan(net: &Net, instance: &Path, pack: &PackInfo, deep: bool) -> Re
     let index = match zipremote::read_index(net, &pack.url).await {
         Ok(i) => i,
         Err(e) if super::net::is_cancelled(&e) => return Err(e),
-        // servidor sem Range ou .zip estranho: download completo resolve tudo
-        Err(e) if e.is::<RangeUnsupported>() || !same => return Ok(full_plan(pack, from)),
-        Err(e) => return Err(e.context("lendo o índice do modpack para reparar arquivos")),
+        // servidor sem Range ou .zip estranho: download completo resolve tudo.
+        // Uma queda de rede não: baixar o pack inteiro (centenas de MB) falharia igual
+        Err(e) if e.is::<RangeUnsupported>() || !(same || is_network(&e)) => return Ok(full_plan(pack, from)),
+        Err(e) => return Err(e.context("lendo o índice do modpack")),
     };
     let remote = map_entries(index.entries);
     let old: HashMap<&str, &FileRec> = state.entries.iter().map(|r| (r.path.as_str(), r)).collect();
@@ -452,7 +499,16 @@ pub async fn plan(net: &Net, instance: &Path, pack: &PackInfo, deep: bool) -> Re
 /// Executa o plano. Retorna o resumo do que foi feito.
 pub async fn apply(net: &Net, prog: &Arc<Progress>, instance: &Path, cache: &Path, pack: &PackInfo, plan: Plan) -> Result<Summary> {
     match plan.mode {
-        Mode::None => Ok(plan.summary),
+        Mode::None => {
+            // instalado por uma versão do launcher que ainda não guardava o SHA-256
+            if let Some(mut state) = installed(instance).filter(|s| s.sha256.is_none() && s.tag == pack.tag) {
+                if pack.sha256.is_some() {
+                    state.sha256 = pack.sha256.clone();
+                    let _ = write_state(instance, &state);
+                }
+            }
+            Ok(plan.summary)
+        }
         Mode::Full => {
             install_full(net, prog, instance, cache, pack).await?;
             Ok(plan.summary)
@@ -471,6 +527,12 @@ struct Journal {
     /// arquivos novos/alterados (o anterior, se havia, está em backup/)
     placed: Vec<String>,
     removed: Vec<String>,
+    /// dos `placed`, os que não existiam antes (None em diários de versões antigas)
+    #[serde(default)]
+    created: Option<Vec<String>>,
+    /// CRC-32 do pack.json de antes da troca
+    #[serde(default)]
+    before: Option<u32>,
 }
 
 fn journal_file(instance: &Path) -> PathBuf {
@@ -478,20 +540,35 @@ fn journal_file(instance: &Path) -> PathBuf {
 }
 
 /// Desfaz uma troca interrompida (PC desligou, erro no meio) e limpa as sobras.
+/// Só pode rodar quando nenhuma atualização está em andamento.
 pub fn recover(instance: &Path) {
-    let meta = meta_dir(instance);
     if let Ok(raw) = std::fs::read(journal_file(instance)) {
         if let Ok(j) = serde_json::from_slice::<Journal>(&raw) {
-            rollback(instance, &j);
+            // o estado novo já foi gravado: a troca terminou, só faltava limpar
+            let committed = j.before.is_some_and(|crc| state_crc(instance).unwrap_or_default() != crc);
+            if !committed && !rollback(instance, &j) {
+                // algum arquivo está em uso: o backup e o diário ficam para a próxima
+                return;
+            }
         }
-        let _ = std::fs::remove_file(journal_file(instance));
     }
+    discard_swap(instance);
+}
+
+/// Apaga o diário e as áreas temporárias da troca.
+fn discard_swap(instance: &Path) {
+    let meta = meta_dir(instance);
+    let _ = std::fs::remove_file(journal_file(instance));
     let _ = std::fs::remove_dir_all(meta.join("staging"));
     let _ = std::fs::remove_dir_all(meta.join("backup"));
 }
 
-fn rollback(instance: &Path, j: &Journal) {
-    let backup = meta_dir(instance).join("backup");
+/// Volta os arquivos de antes da troca. `false` = algum não pôde ser devolvido
+/// (pode ser chamado de novo: o que já voltou não é tocado).
+fn rollback(instance: &Path, j: &Journal) -> bool {
+    let meta = meta_dir(instance);
+    let (backup, staging) = (meta.join("backup"), meta.join("staging"));
+    let mut ok = true;
     for rel in j.placed.iter().chain(j.removed.iter()) {
         let target = instance.join(rel);
         let saved = backup.join(rel);
@@ -499,12 +576,20 @@ fn rollback(instance: &Path, j: &Journal) {
             if let Some(d) = target.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
-            let _ = std::fs::rename(&saved, &target);
-        } else if j.placed.contains(rel) {
-            // arquivo que não existia antes da atualização
-            let _ = std::fs::remove_file(&target);
+            ok &= std::fs::rename(&saved, &target).is_ok();
+            continue;
+        }
+        // sem backup: ou o arquivo não existia antes (apaga), ou a troca ainda não
+        // tinha chegado nele (é o original do jogador: nunca apagar)
+        let new_file = match &j.created {
+            Some(created) => created.contains(rel),
+            None => j.placed.contains(rel) && !staging.join(rel).exists(),
+        };
+        if new_file && target.exists() {
+            ok &= std::fs::remove_file(&target).is_ok();
         }
     }
+    ok
 }
 
 fn move_into(from: &Path, to: &Path) -> Result<()> {
@@ -516,8 +601,12 @@ fn move_into(from: &Path, to: &Path) -> Result<()> {
 
 async fn apply_incremental(net: &Net, prog: &Arc<Progress>, instance: &Path, pack: &PackInfo, plan: Plan) -> Result<()> {
     let meta = meta_dir(instance);
+    if journal_file(instance).exists() {
+        bail!("uma atualização anterior ainda não foi desfeita porque algum arquivo do jogo está em uso; feche o Minecraft (e programas abertos na pasta do jogo) e tente de novo");
+    }
     let staging = meta.join("staging");
     let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_dir_all(meta.join("backup"));
     std::fs::create_dir_all(&staging)?;
 
     // 1) baixa só o que mudou, já conferindo o CRC-32 de cada arquivo
@@ -543,8 +632,15 @@ async fn apply_incremental(net: &Net, prog: &Arc<Progress>, instance: &Path, pac
 
     // 2) troca registrada em diário: tudo ou nada
     prog.stage("downloading", "Aplicando a atualização");
-    let journal = Journal { tag: pack.tag.clone(), placed: plan.fetch.iter().map(|(r, _)| r.clone()).collect(), removed: plan.remove.clone() };
-    std::fs::write(journal_file(instance), serde_json::to_vec(&journal)?)?;
+    let placed: Vec<String> = plan.fetch.iter().map(|(r, _)| r.clone()).collect();
+    let journal = Journal {
+        tag: pack.tag.clone(),
+        created: Some(placed.iter().filter(|r| !instance.join(r).exists()).cloned().collect()),
+        before: Some(state_crc(instance).unwrap_or_default()),
+        placed,
+        removed: plan.remove.clone(),
+    };
+    write_synced(&journal_file(instance), &serde_json::to_vec(&journal)?)?;
     let backup = meta.join("backup");
     let result = (|| -> Result<()> {
         for rel in &journal.removed {
@@ -561,44 +657,66 @@ async fn apply_incremental(net: &Net, prog: &Arc<Progress>, instance: &Path, pac
             move_into(&staging.join(rel), &target)?;
         }
         let entries = plan.remote.iter().map(|(rel, e)| FileRec { path: rel.clone(), crc: e.crc32, size: e.size }).collect();
-        write_state(instance, &InstalledPack { tag: pack.tag.clone(), layout: LAYOUT, entries, files: Vec::new() })
+        write_state(instance, &InstalledPack { tag: pack.tag.clone(), layout: LAYOUT, entries, files: Vec::new(), sha256: pack.sha256.clone() })
     })();
     if let Err(e) = result {
-        rollback(instance, &journal);
-        let _ = std::fs::remove_file(journal_file(instance));
-        let _ = std::fs::remove_dir_all(&staging);
-        let _ = std::fs::remove_dir_all(&backup);
+        if !rollback(instance, &journal) {
+            return Err(e.context("a atualização parou no meio porque algum arquivo do jogo está em uso; feche o Minecraft e clique em JOGAR de novo para o launcher desfazer a troca"));
+        }
+        discard_swap(instance);
         return Err(e.context("a atualização foi desfeita; a versão anterior continua instalada"));
     }
-    let _ = std::fs::remove_file(journal_file(instance));
-    let _ = std::fs::remove_dir_all(&staging);
-    let _ = std::fs::remove_dir_all(&backup);
+    discard_swap(instance);
     Ok(())
+}
+
+/// Apaga downloads antigos do modpack (cada .zip tem centenas de MB).
+fn clean_cache(cache: &Path, keep: &Path) {
+    let keep = keep.file_name().unwrap_or_default().to_string_lossy();
+    for e in std::fs::read_dir(cache).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ours = name.starts_with("TEOF-") && (name.ends_with(".zip") || name.ends_with(".zip.part"));
+        if ours && !name.starts_with(&*keep) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// O .zip já foi baixado e conferido antes (ex.: extração cancelada)?
+async fn already_downloaded(zip: &Path, pack: &PackInfo) -> bool {
+    let Ok(meta) = tokio::fs::metadata(zip).await else { return false };
+    let Some(sha) = &pack.sha256 else { return false };
+    pack.size == Some(meta.len()) && super::net::sha256_file(zip).await.is_ok_and(|h| h.eq_ignore_ascii_case(sha))
 }
 
 async fn install_full(net: &Net, prog: &Arc<Progress>, instance: &Path, cache: &Path, pack: &PackInfo) -> Result<()> {
     // o nome inclui o tamanho: um .part de outro anexo da mesma tag nunca é "retomado"
     let zip_path = cache.join(format!("{}-{}.zip", pack.tag, pack.size.unwrap_or(0)));
+    clean_cache(cache, &zip_path);
     prog.set_current(format!("{}.zip", pack.tag));
-    net.fetch_resumable(&pack.url, &zip_path, pack.size, pack.sha256.as_deref(), prog)
-        .await
-        .with_context(|| format!("baixando o modpack {}", pack.tag))?;
+    if !already_downloaded(&zip_path, pack).await {
+        net.fetch_resumable(&pack.url, &zip_path, pack.size, pack.sha256.as_deref(), prog)
+            .await
+            .with_context(|| format!("baixando o modpack {}", pack.tag))?;
+    }
     net.check()?;
 
     prog.stage("downloading", &format!("Instalando {}", pack.tag));
     let instance = instance.to_owned();
-    let tag = pack.tag.clone();
+    let info = pack.clone();
     let cancel_net = net.clone();
     let zip_for_task = zip_path.clone();
     let prog_task = prog.clone();
-    tokio::task::spawn_blocking(move || extract(&cancel_net, &prog_task, &zip_for_task, &instance, &tag))
-        .await?
-        .context("extraindo o modpack")?;
-    let _ = tokio::fs::remove_file(&zip_path).await;
+    let done = tokio::task::spawn_blocking(move || extract(&cancel_net, &prog_task, &zip_for_task, &instance, &info)).await?;
+    // cancelado: o .zip conferido fica para a próxima vez não baixar tudo de novo
+    if !done.as_ref().is_err_and(super::net::is_cancelled) {
+        let _ = tokio::fs::remove_file(&zip_path).await;
+    }
+    done.context("extraindo o modpack")?;
     Ok(())
 }
 
-fn extract(net: &Net, prog: &Progress, zip_path: &Path, instance: &Path, tag: &str) -> Result<()> {
+fn extract(net: &Net, prog: &Progress, zip_path: &Path, instance: &Path, pack: &PackInfo) -> Result<()> {
     use std::io::{Read, Write};
     let mut zip = zip::ZipArchive::new(std::fs::File::open(zip_path)?).context("o arquivo do modpack não é um .zip válido")?;
     let names: Vec<String> = (0..zip.len())
@@ -623,14 +741,23 @@ fn extract(net: &Net, prog: &Progress, zip_path: &Path, instance: &Path, tag: &s
     // remove o que a versão anterior instalou e saiu do pack (ex.: mods antigos);
     // sem estado durante a extração: se for interrompida, a próxima vez reinstala
     std::fs::create_dir_all(instance)?;
+    std::fs::create_dir_all(meta_dir(instance))?;
+    let mut before: Installing = std::fs::read(installing_file(instance)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     if let Some(old) = installed(instance) {
-        for f in old.paths().iter().filter(|f| !new_files.contains(*f) && !is_keep(f)) {
-            if let Some(rel) = safe_rel(f) {
-                let _ = std::fs::remove_file(instance.join(rel));
-            }
+        before.paths.extend(old.paths());
+        before.old = old.entries;
+    }
+    for f in before.paths.iter().filter(|f| !new_files.contains(*f) && !is_keep(f)) {
+        if let Some(rel) = safe_rel(f) {
+            let _ = std::fs::remove_file(instance.join(&rel));
+            let _ = std::fs::remove_file(instance.join(format!("{rel}{COMPAT_OFF}")));
         }
     }
+    // se a extração parar no meio, a próxima ainda sabe tudo que o pack pôs na pasta
+    before.paths = new_files.iter().cloned().collect();
+    write_synced(&installing_file(instance), &serde_json::to_vec(&before)?)?;
     let _ = std::fs::remove_file(state_file(instance));
+    let old: HashMap<&str, &FileRec> = before.old.iter().map(|r| (r.path.as_str(), r)).collect();
 
     prog.set_totals(new_files.len() as u64, 0);
     let mut records = Vec::with_capacity(new_files.len());
@@ -644,7 +771,9 @@ fn extract(net: &Net, prog: &Progress, zip_path: &Path, instance: &Path, tag: &s
         let Some(rel) = safe_rel(entry.name()).and_then(|n| strip(&n)) else { continue };
         records.push(FileRec { path: rel.clone(), crc: entry.crc32(), size: entry.size() });
         let target = instance.join(&rel);
-        if is_keep(&rel) && target.exists() {
+        // arquivos do jogador, e configs que o pack não mudou desde a versão instalada
+        let same_config = is_config(&rel) && old.get(rel.as_str()).is_some_and(|r| r.crc == entry.crc32() && r.size == entry.size());
+        if (is_keep(&rel) || same_config) && target.exists() {
             prog.file_done();
             continue;
         }
@@ -653,7 +782,7 @@ fn extract(net: &Net, prog: &Progress, zip_path: &Path, instance: &Path, tag: &s
         }
         prog.set_current(rel.clone());
         let tmp = target.with_extension("forbidden-tmp");
-        {
+        let written = (|| -> Result<()> {
             let mut out = std::fs::File::create(&tmp)?;
             loop {
                 let n = entry.read(&mut buf)?;
@@ -662,11 +791,26 @@ fn extract(net: &Net, prog: &Progress, zip_path: &Path, instance: &Path, tag: &s
                 }
                 out.write_all(&buf[..n])?;
             }
+            drop(out);
+            std::fs::rename(&tmp, &target)?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.context(format!("gravando {rel}")));
         }
-        std::fs::rename(&tmp, &target).with_context(|| format!("gravando {rel}"))?;
         prog.file_done();
     }
-    write_state(instance, &InstalledPack { tag: tag.to_string(), layout: LAYOUT, entries: records, files: Vec::new() })
+    // caminho repetido no .zip: vale o último, que é o que ficou no disco
+    let mut seen = HashSet::new();
+    records.reverse();
+    records.retain(|r| seen.insert(r.path.clone()));
+    records.reverse();
+    write_state(instance, &InstalledPack { tag: pack.tag.clone(), layout: LAYOUT, entries: records, files: Vec::new(), sha256: pack.sha256.clone() })?;
+    let _ = std::fs::remove_file(installing_file(instance));
+    // o pack inteiro foi regravado: não há mais troca antiga para desfazer
+    discard_swap(instance);
+    Ok(())
 }
 
 /// Para os testes que acessam a rede: o release TEOF mais novo PUBLICADO e o
@@ -727,7 +871,7 @@ mod tests {
             std::fs::write(dir.join(rel), body).unwrap();
             entries.push(FileRec { path: rel.into(), crc: crc32fast::hash(body.as_bytes()), size: body.len() as u64 });
         }
-        write_state(&dir, &InstalledPack { tag: "TEOF-5.6".into(), layout: LAYOUT, entries, files: Vec::new() }).unwrap();
+        write_state(&dir, &InstalledPack { tag: "TEOF-5.6".into(), layout: LAYOUT, entries, files: Vec::new(), sha256: None }).unwrap();
         std::fs::write(dir.join("mods/velho.jar.compat-off"), "x").unwrap();
 
         let off = set_compat(&dir, true).unwrap();
@@ -803,13 +947,127 @@ mod tests {
         std::fs::write(backup.join("mods/a.jar"), b"antigo").unwrap();
         std::fs::write(dir.join("mods/b.jar"), b"novo").unwrap();
         std::fs::write(backup.join("mods/c.jar"), b"removido").unwrap();
-        let j = Journal { tag: "TEOF-9.9".into(), placed: vec!["mods/a.jar".into(), "mods/b.jar".into()], removed: vec!["mods/c.jar".into()] };
+        let j = Journal { tag: "TEOF-9.9".into(), placed: vec!["mods/a.jar".into(), "mods/b.jar".into()], removed: vec!["mods/c.jar".into()], created: None, before: None };
         std::fs::write(journal_file(&dir), serde_json::to_vec(&j).unwrap()).unwrap();
         recover(&dir);
         assert_eq!(std::fs::read(dir.join("mods/a.jar")).unwrap(), b"antigo");
         assert!(!dir.join("mods/b.jar").exists());
         assert_eq!(std::fs::read(dir.join("mods/c.jar")).unwrap(), b"removido");
         assert!(!journal_file(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pasta(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("forbidden-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        std::fs::create_dir_all(meta_dir(&dir)).unwrap();
+        dir
+    }
+
+    fn rec(path: &str, body: &[u8]) -> FileRec {
+        FileRec { path: path.into(), crc: crc32fast::hash(body), size: body.len() as u64 }
+    }
+
+    #[test]
+    fn desfazer_nao_apaga_o_que_a_troca_ainda_nao_tocou() {
+        for created in [Some(vec!["mods/novo.jar".to_string()]), None] {
+            let dir = pasta("rollback");
+            let meta = meta_dir(&dir);
+            std::fs::create_dir_all(meta.join("staging/mods")).unwrap();
+            std::fs::create_dir_all(meta.join("backup/mods")).unwrap();
+            // a.jar já trocado; b.jar (original) e novo.jar ainda esperando na área separada
+            std::fs::write(dir.join("mods/a.jar"), "a novo").unwrap();
+            std::fs::write(meta.join("backup/mods/a.jar"), "a antigo").unwrap();
+            std::fs::write(dir.join("mods/b.jar"), "b antigo").unwrap();
+            std::fs::write(meta.join("staging/mods/b.jar"), "b novo").unwrap();
+            std::fs::write(meta.join("staging/mods/novo.jar"), "novo").unwrap();
+            let j = Journal { tag: "TEOF-9".into(), placed: vec!["mods/a.jar".into(), "mods/b.jar".into(), "mods/novo.jar".into()], removed: vec![], created, before: None };
+            assert!(rollback(&dir, &j));
+            assert_eq!(std::fs::read(dir.join("mods/b.jar")).unwrap(), b"b antigo");
+            assert_eq!(std::fs::read(dir.join("mods/a.jar")).unwrap(), b"a antigo");
+            assert!(!dir.join("mods/novo.jar").exists());
+            if j.created.is_some() {
+                // repetir (a 1ª vez parou num arquivo em uso) não apaga o que já voltou
+                assert!(rollback(&dir, &j));
+                assert!(dir.join("mods/a.jar").exists());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn troca_concluida_nao_e_desfeita_na_proxima_abertura() {
+        let dir = pasta("concluida");
+        let state = |tag: &str| InstalledPack { tag: tag.into(), layout: LAYOUT, ..Default::default() };
+        write_state(&dir, &state("TEOF-1")).unwrap();
+        let before = state_crc(&dir);
+        // o PC desligou depois de gravar o estado novo e antes de apagar o diário
+        std::fs::create_dir_all(meta_dir(&dir).join("backup/mods")).unwrap();
+        std::fs::write(meta_dir(&dir).join("backup/mods/velho.jar"), "velho").unwrap();
+        let j = Journal { tag: "TEOF-2".into(), placed: vec![], removed: vec!["mods/velho.jar".into()], created: Some(vec![]), before };
+        std::fs::write(journal_file(&dir), serde_json::to_vec(&j).unwrap()).unwrap();
+        write_state(&dir, &state("TEOF-2")).unwrap();
+        recover(&dir);
+        assert!(!dir.join("mods/velho.jar").exists(), "mod removido voltaria duplicado");
+        assert!(!journal_file(&dir).exists() && !meta_dir(&dir).join("backup").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn calcular_o_plano_nao_mexe_numa_atualizacao_em_andamento() {
+        let dir = pasta("plano");
+        write_state(&dir, &InstalledPack { tag: "TEOF-1".into(), layout: LAYOUT, entries: vec![rec("mods/a.jar", b"a")], files: vec![], sha256: None }).unwrap();
+        std::fs::write(dir.join("mods/a.jar"), "a").unwrap();
+        std::fs::create_dir_all(meta_dir(&dir).join("staging")).unwrap();
+        std::fs::write(meta_dir(&dir).join("staging/x"), "x").unwrap();
+        std::fs::write(journal_file(&dir), "{}").unwrap();
+        let net = Net::new(Default::default()).unwrap();
+        let pack = PackInfo { tag: "TEOF-1".into(), url: "http://127.0.0.1:1/".into(), size: None, sha256: None };
+        assert_eq!(plan(&net, &dir, &pack, false).await.unwrap().mode, Mode::None);
+        assert!(meta_dir(&dir).join("staging/x").exists() && journal_file(&dir).exists());
+        // sem rede numa versão nova: erro (joga com a instalada), não um download completo
+        let newer = PackInfo { tag: "TEOF-2".into(), ..pack };
+        let e = plan(&net, &dir, &newer, false).await.err().expect("deveria falhar sem rede");
+        assert!(is_network(&e), "{e:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instalacao_completa_interrompida_limpa_as_sobras_e_mantem_configs() {
+        use std::io::Write;
+        let dir = pasta("completa");
+        let zip = |files: &[(&str, &str)]| {
+            let path = dir.join("pack.zip");
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for (n, b) in files {
+                z.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+                z.write_all(b.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+            path
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let net = Net::new(cancel.clone()).unwrap();
+        let info = |tag: &str| PackInfo { tag: tag.into(), url: String::new(), size: None, sha256: None };
+        let v1 = zip(&[("mods/a-1.jar", "a1"), ("config/a.cfg", "padrao"), ("config/b.cfg", "b1")]);
+        extract(&net, &Progress::default(), &v1, &dir, &info("TEOF-1")).unwrap();
+        std::fs::write(dir.join("config/a.cfg"), "editado pelo jogador").unwrap();
+        // a 2.0 é cancelada antes de terminar
+        let v2 = zip(&[("mods/a-2.jar", "a2"), ("config/a.cfg", "padrao"), ("config/b.cfg", "b2")]);
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(extract(&net, &Progress::default(), &v2, &dir, &info("TEOF-2")).is_err());
+        assert!(installed(&dir).is_none());
+        std::fs::write(dir.join("mods/a-2.jar"), "a2").unwrap(); // já tinha saído do .zip
+        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        // e a próxima vez já encontra a 3.0
+        let v3 = zip(&[("mods/a-3.jar", "a3"), ("config/a.cfg", "padrao"), ("config/b.cfg", "b3")]);
+        extract(&net, &Progress::default(), &v3, &dir, &info("TEOF-3")).unwrap();
+        let mods: Vec<String> = std::fs::read_dir(dir.join("mods")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(mods, vec!["a-3.jar"], "mods de versões anteriores ficaram na pasta");
+        assert_eq!(std::fs::read(dir.join("config/a.cfg")).unwrap(), b"editado pelo jogador");
+        assert_eq!(std::fs::read(dir.join("config/b.cfg")).unwrap(), b"b3");
+        assert!(!installing_file(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
