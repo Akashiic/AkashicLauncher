@@ -1,4 +1,4 @@
-//! Monta a linha de comando do Minecraft 1.7.10 + Forge e acompanha o processo:
+//! Monta a linha de comando do Minecraft 1.7.10 + Forge (no Java 21) e acompanha o processo:
 //! logs em lotes para a interface, aviso quando a janela do jogo abre e quando fecha.
 
 use std::path::{Path, PathBuf};
@@ -67,7 +67,8 @@ impl Window {
     }
 }
 
-/// Extrai os nativos (LWJGL, OpenAL, JInput) para a pasta da instância.
+/// Extrai os nativos antigos (JInput, Twitch) para a pasta da instância.
+/// O LWJGL 3 extrai os próprios nativos do classpath.
 pub fn extract_natives(natives: &[(PathBuf, Vec<String>)], dir: &Path) -> Result<()> {
     use std::io::Read;
     let _ = std::fs::remove_dir_all(dir);
@@ -100,17 +101,12 @@ fn has_flag(args: &[String], prefix: &str) -> bool {
 /// Linha de comando completa (executável + argumentos).
 pub fn command_line(s: &Spec) -> Vec<String> {
     let sep = if cfg!(windows) { ";" } else { ":" };
-    // classpath: Forge e as bibliotecas dele primeiro (vencem duplicadas, ex.: guava 17 > 15)
-    let mut seen = std::collections::HashSet::new();
-    let mut cp: Vec<String> = vec![s.forge.jar.to_string_lossy().into_owned()];
-    for (key, path) in s.forge.classpath.iter().chain(s.vanilla.classpath.iter()) {
-        if seen.insert(key.clone()) {
-            cp.push(path.to_string_lossy().into_owned());
-        }
-    }
-    cp.push(s.vanilla.jar.to_string_lossy().into_owned());
+    let cp: Vec<String> = s.forge.classpath.iter().chain([&s.vanilla.jar]).map(|p| p.to_string_lossy().into_owned()).collect();
+    let (cp, natives) = (cp.join(sep), s.natives.to_string_lossy());
 
-    let mut args: Vec<String> = Vec::new();
+    // flags de Java 8 que não existem mais (CMS, MaxPermSize...) são ignoradas em
+    // vez de impedir o jogo de abrir
+    let mut args: Vec<String> = vec!["-XX:+IgnoreUnrecognizedVMOptions".into()];
     if !has_flag(s.jvm_args, "-Xms") {
         args.push("-Xms1G".into());
     }
@@ -122,14 +118,8 @@ pub fn command_line(s: &Spec) -> Vec<String> {
     if matches!(s.window, Window::Borderless(..)) {
         args.push("-Dorg.lwjgl.opengl.Window.undecorated=true".into());
     }
-    if cfg!(windows) {
-        // truque do launcher oficial: drivers Intel antigos tratam o processo como "minecraft.exe"
-        args.push("-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump".into());
-    }
-    if cfg!(target_os = "macos") {
-        args.push("-XstartOnFirstThread".into());
-    }
-    args.push(format!("-Djava.library.path={}", s.natives.to_string_lossy()));
+    // o que o lwjgl3ify pede para o Java 21: classpath, nativos, --add-opens...
+    args.extend(s.forge.jvm_args.iter().map(|a| a.replace("${classpath}", &cp).replace("${natives_directory}", &natives)));
     args.push("-Dfml.ignoreInvalidMinecraftCertificates=true".into());
     args.push("-Dfml.ignorePatchDiscrepancies=true".into());
     args.push("-Dlog4j2.formatMsgNoLookups=true".into());
@@ -138,8 +128,6 @@ pub fn command_line(s: &Spec) -> Vec<String> {
     }
     args.push("-Dminecraft.launcher.brand=forbidden-launcher".into());
     args.push(format!("-Dminecraft.launcher.version={}", env!("CARGO_PKG_VERSION")));
-    args.push("-cp".into());
-    args.push(cp.join(sep));
     args.push(s.forge.main_class.clone());
 
     let uuid = s.account.uuid.replace('-', "");
@@ -155,8 +143,8 @@ pub fn command_line(s: &Spec) -> Vec<String> {
     };
     let user_type = if s.access_token.is_some() { "msa" } else { "legacy" };
     let assets = s.mc_root.join("assets");
-    for a in s.forge.minecraft_arguments.split_whitespace() {
-        let v = match a {
+    for a in &s.forge.game_args {
+        let v = match a.as_str() {
             "${auth_player_name}" => s.account.username.clone(),
             "${version_name}" => s.forge.id.clone(),
             "${game_directory}" => s.instance.to_string_lossy().into_owned(),
@@ -332,11 +320,10 @@ async fn read_lines(pipe: impl AsyncRead + Unpin, mut each: impl FnMut(String) -
 
 /// Marcos do log do Forge → progresso da fase "abrindo o portal".
 fn milestone(line: &str) -> Option<f64> {
-    let marks: [(&str, f64); 6] = [
-        ("Loading tweak class name cpw.mods.fml.common.launcher.FMLTweaker", 0.15),
-        ("Forge Mod Loader version", 0.25),
-        ("Loading tweak class name cpw.mods.fml.common.launcher.FMLDeobfTweaker", 0.4),
-        ("Launching wrapped minecraft", 0.6),
+    let marks: [(&str, f64); 5] = [
+        ("RFB plugins", 0.1),
+        ("Installing tweaker cpw.mods.fml.common.launcher.FMLTweaker", 0.4),
+        ("Forge Mod Loader version", 0.5),
         ("Setting user:", 0.8),
         ("LWJGL Version", 1.0),
     ];
@@ -553,6 +540,45 @@ mod tests {
         assert!(!still_running(&dir));
         assert!(!running_file(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comando_para_o_java_21() {
+        let forge = Forge {
+            id: "1.7.10-lwjgl3ify".into(),
+            main_class: "rfb.Main".into(),
+            game_args: ["--username", "${auth_player_name}", "--version", "${version_name}"].map(String::from).into(),
+            jvm_args: ["-Djava.library.path=${natives_directory}", "-cp", "${classpath}", "--add-opens", "java.base/java.lang=ALL-UNNAMED"].map(String::from).into(),
+            classpath: vec!["patches.jar".into(), "forge.jar".into()],
+            natives: Vec::new(),
+            jobs: Vec::new(),
+            from_pack: true,
+        };
+        let vanilla = Vanilla { jar: "mc.jar".into(), asset_index: "1.7.10".into(), logging_arg: None, jobs: Vec::new() };
+        let account = Account { username: "Teste".into(), uuid: "0".into(), kind: "offline".into() };
+        let user: Vec<String> = ["-XX:+UseConcMarkSweepGC", "-Xmx3G"].map(String::from).into();
+        let cmd = command_line(&Spec {
+            java: Path::new("java"),
+            instance: Path::new("inst"),
+            mc_root: Path::new("mc"),
+            natives: Path::new("nat"),
+            vanilla: &vanilla,
+            forge: &forge,
+            account: &account,
+            access_token: None,
+            memory_gb: 6,
+            jvm_args: &user,
+            window: Window::Fullscreen,
+        });
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let at = |s: &str| cmd.iter().position(|a| a == s).unwrap_or_else(|| panic!("faltou {s}: {cmd:?}"));
+        assert_eq!(cmd[at("-cp") + 1], ["patches.jar", "forge.jar", "mc.jar"].join(sep));
+        at("-Djava.library.path=nat");
+        assert!(at("-XX:+IgnoreUnrecognizedVMOptions") < at("-XX:+UseConcMarkSweepGC"));
+        assert!(at("--add-opens") < at("rfb.Main") && at("rfb.Main") < at("--username"));
+        assert_eq!(cmd[at("--username") + 1], "Teste");
+        assert_eq!(cmd[at("--fullscreen") + 1], "true");
+        assert!(!cmd.iter().any(|a| a == "-Xmx6G" || a.contains("${")));
     }
 
     #[test]

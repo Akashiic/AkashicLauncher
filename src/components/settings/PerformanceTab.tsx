@@ -16,12 +16,12 @@ import { useLaunch } from '@/store/launch'
 import { cn, EASE } from '@/lib/cn'
 import { TONE_VAR } from '@/theme'
 
-/** Faixas pensadas para Java 8 + Forge 1.7.10. */
+/** Faixas pensadas para Java 21 + Forge 1.7.10. */
 function ramVerdict(gb: number) {
   if (gb < 4) return { level: 'low', icon: AlertTriangle, text: 'Pouca memória — o modpack pode travar ou crashar ao carregar mundos.', cls: 'text-warning border-warning/30 bg-warning/10', tone: TONE_VAR.warning }
-  if (gb <= 6) return { level: 'ideal', icon: CheckCircle2, text: 'Ideal para 1.7.10. Faixa de melhor desempenho do Garbage Collector do Java 8.', cls: 'text-success border-success/30 bg-success/10', tone: TONE_VAR.success }
+  if (gb <= 6) return { level: 'ideal', icon: CheckCircle2, text: 'Ideal para 1.7.10. Faixa de melhor desempenho do coletor de memória do Java.', cls: 'text-success border-success/30 bg-success/10', tone: TONE_VAR.success }
   if (gb <= 10) return { level: 'high', icon: AlertTriangle, text: 'Alto. Funciona, mas pausas de GC ficam mais longas — só use com shaders ou muitos mods extras.', cls: 'text-warning border-warning/30 bg-warning/10', tone: TONE_VAR.warning }
-  return { level: 'excess', icon: XOctagon, text: 'Excessivo para o Java 8. Heaps gigantes causam travadas de vários segundos (stop-the-world).', cls: 'text-danger-text border-danger/40 bg-danger/10', tone: TONE_VAR.danger }
+  return { level: 'excess', icon: XOctagon, text: 'Excessivo. Memória demais para o Java deixa as pausas do coletor longas e sobra pouco para o Windows e a placa de vídeo.', cls: 'text-danger-text border-danger/40 bg-danger/10', tone: TONE_VAR.danger }
 }
 
 export function PerformanceTab() {
@@ -126,7 +126,7 @@ export function PerformanceTab() {
 
       <GpuSection />
 
-      <Section title="Java" desc="O launcher baixa e cuida do próprio Java 8 (o mesmo para todos os jogadores, conferido pelo SHA-256 oficial). Você não precisa instalar nada.">
+      <Section title="Java" desc="O launcher baixa e cuida do próprio Java 21 (o mesmo para todos os jogadores, conferido pelo SHA-256 oficial). Você não precisa instalar nada.">
         <div className="flex items-center gap-4 rounded-xl border border-success/30 bg-bg/70 px-4 py-3.5">
           <span className="grid h-11 w-11 shrink-0 place-items-center rounded-lg border border-accent bg-brand text-fg">
             <Coffee size={20} />
@@ -155,7 +155,7 @@ export function PerformanceTab() {
           <div className="flex items-center justify-between gap-4 px-4 py-3">
             <div>
               <div className="text-sm font-medium text-fg">Usar outro Java (avançado)</div>
-              <div className="text-xs text-muted">Só para quem sabe o que está fazendo. O Zulu incluso é o recomendado.</div>
+              <div className="text-xs text-muted">Precisa ser um Java 21. O Zulu do launcher é o recomendado.</div>
             </div>
             <Switch checked={s.javaMode === 'custom'} label="Usar outro Java" onChange={(on) => update({ javaMode: on ? 'custom' : 'bundled' })} />
           </div>
@@ -167,18 +167,18 @@ export function PerformanceTab() {
                     <input
                       value={s.javaPath}
                       onChange={(e) => update({ javaPath: e.target.value })}
-                      placeholder="C:\Program Files\Java\jre1.8.0\bin\javaw.exe"
+                      placeholder="C:\Program Files\Java\jdk-21\bin\javaw.exe"
                       spellCheck={false}
                       aria-label="Caminho do Java"
                       className="h-10 flex-1 rounded-xl border border-line bg-bg/70 px-3 font-mono text-xs text-fg placeholder:text-subtle focus:border-accent focus:outline-none"
                     />
-                    <Button size="md" icon={<FolderSearch size={14} />} onClick={() => toast({ kind: 'info', title: 'Caminho do Java', body: 'Cole no campo o caminho completo do javaw.exe (Java 8).' })}>
+                    <Button size="md" icon={<FolderSearch size={14} />} onClick={() => toast({ kind: 'info', title: 'Caminho do Java', body: 'Cole no campo o caminho completo do javaw.exe (Java 21).' })}>
                       Procurar
                     </Button>
                   </div>
                   <div className="mt-2 flex items-start gap-2 text-xs text-warning">
                     <AlertTriangle size={13} className="mt-px shrink-0" />
-                    <span>A 1.7.10 só roda em Java 8. Java 11, 17 ou mais novo faz o Forge crashar ao abrir. {!s.javaPath.trim() && 'Sem caminho, o launcher continua usando o Zulu incluso.'}</span>
+                    <span>O jogo só abre com o Java 21. Se o caminho for de outra versão, o launcher avisa e usa o Zulu. {!s.javaPath.trim() && 'Sem caminho, o launcher continua usando o Zulu.'}</span>
                   </div>
                 </div>
               </motion.div>

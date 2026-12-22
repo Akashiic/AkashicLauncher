@@ -47,13 +47,13 @@ const MOD_FILES = [
   'mods/EnderIO-1.7.10-2.3.0.429.jar', 'mods/Railcraft_1.7.10-9.12.2.0.jar', 'mods/Witchery-0.24.1.jar',
   'mods/BiomesOPlenty-1.7.10-2.1.0.jar', 'mods/ExtraUtilities-1.2.12.jar', 'mods/ThermalExpansion-4.1.5.jar',
   'config/forge.cfg', 'config/thaumcraft.cfg', 'assets/indexes/1.7.10.json', 'libraries/net/minecraftforge/forge-10.13.4.1614.jar',
-  'libraries/org/lwjgl/lwjgl/2.9.1/lwjgl-2.9.1.jar', 'versions/1.7.10/1.7.10.jar', 'resourcepacks/Akashic-UI.zip',
+  'libraries/org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3.jar', 'versions/1.7.10/1.7.10.jar', 'resourcepacks/Akashic-UI.zip',
 ]
 
 const BOOT_LOGS = [
   '[Client thread/INFO] [FML]: Forge Mod Loader version 7.99.40.1614 for Minecraft 1.7.10 loading',
   `[Client thread/INFO] [FML]: Java is ${JAVA_RUNTIME.vmBanner}`,
-  '[Client thread/INFO] [LaunchWrapper]: Loading tweak class name cpw.mods.fml.common.launcher.FMLTweaker',
+  '[Client thread/INFO] [LaunchWrapper]: Installing tweaker cpw.mods.fml.common.launcher.FMLTweaker',
   '[Client thread/INFO] [FML]: Searching ./mods for mods',
   '[Client thread/INFO] [FML]: Forge Mod Loader has identified 186 mods to load',
   '[Client thread/INFO] [FastCraft]: FastCraft 1.25 loaded.',
@@ -170,7 +170,7 @@ export const useLaunch = create<LaunchStore>((set, get) => {
     log(account ? `[Launcher] Perfil: ${account.username} (${account.type === 'microsoft' ? 'Microsoft' : 'offline'}) · UUID ${account.uuid}` : '[Launcher] Nenhum perfil selecionado')
     const java = settings.javaMode === 'custom' && settings.javaPath.trim() ? settings.javaPath.trim() : JAVA_RUNTIME.executable
     log(`[Launcher] Java: ${settings.javaMode === 'custom' ? 'personalizado' : javaLabel}`)
-    log(`[Launcher] ${java} -Xms1G -Xmx${settings.memoryGb}G ${normalizeFlags(settings.jvmArgs)} net.minecraft.launchwrapper.Launch`)
+    log(`[Launcher] ${java} -Xms1G -Xmx${settings.memoryGb}G ${normalizeFlags(settings.jvmArgs)} com.gtnewhorizons.retrofuturabootstrap.MainStartOnFirstThread`)
     let i = 0
     clear()
     timer = window.setInterval(() => {

@@ -1,14 +1,16 @@
 //! Núcleo do launcher: do clique em JOGAR até a janela do Minecraft 1.7.10 abrir.
 //!
-//! Etapas: Java (Zulu 8u512) → Minecraft 1.7.10 → modpack TEOF- (instala/atualiza)
+//! Etapas: Java 21 (Azul Zulu) → Minecraft 1.7.10 → modpack TEOF- (instala/atualiza)
 //! → Forge e bibliotecas → nativos → processo do jogo. O progresso vai para a
 //! interface pelo evento `launch:progress`; os logs, por `launch:logs`.
 
+mod compat;
 pub mod crash;
 pub mod forge;
 pub mod gpu;
 pub mod java;
 pub mod launch;
+mod log4j;
 pub mod minecraft;
 pub mod modpack;
 pub mod net;
@@ -207,17 +209,34 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
     };
 
     // 1) Java
-    prog.stage("verifying", "Java 8 (Zulu 8u512)");
-    let java = match req.java_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(custom) => {
-            let pb = PathBuf::from(custom);
-            if !pb.is_file() {
-                bail!("o Java personalizado não foi encontrado: {custom}");
-            }
-            pb
+    prog.stage("verifying", java::LABEL);
+    let mut custom_java = None;
+    if let Some(custom) = req.java_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(custom);
+        if !pb.is_file() {
+            bail!("o Java personalizado não foi encontrado: {custom}");
         }
+        match java::major_version(&pb).await {
+            Some(java::MAJOR) => custom_java = Some(pb),
+            // só o Java 21 abre o jogo: usa o do launcher em vez de falhar
+            other => {
+                let found = other.map_or("de versão desconhecida".to_string(), |v| format!("Java {v}"));
+                log(app, format!("O Java personalizado é {found}, e o jogo precisa do Java {}: usando o do launcher. ({custom})", java::MAJOR));
+                let _ = app.emit("launch:notice", serde_json::json!({
+                    "kind": "warning",
+                    "title": "Java personalizado ignorado",
+                    "body": format!("O caminho escolhido é {found}. O jogo só usa o Java {}, então abrimos com o que vem no launcher.", java::MAJOR),
+                }));
+            }
+        }
+    }
+    let java = match custom_java {
+        Some(j) => j,
         None => java::ensure(&net, &prog, &p.runtime, &p.cache, p.bundled.as_deref()).await?,
     };
+    if java::remove_old_runtimes(&p.runtime).await {
+        log(app, "Java 8 antigo do launcher removido.");
+    }
     log(app, format!("Java: {}", java.display()));
     // Intel HD 2000/3000 no Windows 10: o driver só dá OpenGL acelerado a um Java
     // que não se declara "Windows 10" (modo compatibilidade, placa Intel antiga)
@@ -337,6 +356,11 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
         Ok(_) => {}
         Err(e) => log(app, format!("Não deu para aplicar o modo compatibilidade: {e:#}")),
     }
+    match compat::set_openblocks(&p.instance, req.compat_gpu) {
+        Ok(true) => log(app, format!("OpenBlocks: guia com desenho {}.", if req.compat_gpu { "simples (modo compatibilidade)" } else { "avançado" })),
+        Ok(false) => {}
+        Err(e) => log(app, format!("Não deu para ajustar o OpenBlocks: {e:#}")),
+    }
 
     // só nos testes: troca um mod do pack por um jar recém-compilado ("prefixo=caminho")
     #[cfg(test)]
@@ -369,15 +393,18 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
 
     // 4) Forge e bibliotecas
     prog.stage(phase, "Forge 1.7.10");
-    let forge = forge::plan(&net, &prog, &p.mc, &p.instance).await?;
+    let mut forge = forge::plan(&net, &prog, &p.mc, &p.instance).await?;
     let n = net.ensure_all(forge.jobs.clone(), &prog, false, 8).await?;
+    if let Err(e) = log4j::apply(&mut forge.classpath) {
+        log(app, format!("Não deu para corrigir o log4j para o Java 21: {e:#}"));
+    }
     log(app, format!("Forge: {} ({}){}", forge.id, if forge.from_pack { "do modpack" } else { "oficial" }, if n > 0 { format!(", {n} bibliotecas baixadas") } else { String::new() }));
 
     // 5) Nativos e processo
     prog.stage("launching", "Abrindo o Minecraft");
     net.check()?;
     let natives = p.instance.join(".forbidden").join("natives");
-    let (list, dir) = (vanilla.natives.clone(), natives.clone());
+    let (list, dir) = (forge.natives.clone(), natives.clone());
     tokio::task::spawn_blocking(move || launch::extract_natives(&list, &dir)).await??;
     std::fs::create_dir_all(&p.instance)?;
     let monitor = app
