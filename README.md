@@ -193,6 +193,7 @@ O launcher **não vem com modpack nenhum**: o primeiro JOGAR instala a versão m
 O launcher usa **só o Java 21**: Azul Zulu 21.0.13.1, 64-bit. O Java 8 não é mais baixado nem aceito. Tudo sobre o runtime fica em `src/lib/java.ts` (interface) e `src-tauri/src/game/java.rs` (download).
 
 - **Por que funciona no 1.7.10:** o Forge 1.7.10 puro só abre no Java 8. O modpack traz o mod **lwjgl3ify** (3.x), que troca o LaunchWrapper pelo RetroFuturaBootstrap e o LWJGL 2 pelo LWJGL 3. O launcher lê o perfil de dentro do próprio mod (`src-tauri/src/game/forge.rs`), então as versões sempre combinam com o pack.
+- **log4j:** o log4j do 1.7.10 fecha o jogo no Java 21 quando um mod só queria registrar um erro (em placas com OpenGL 3.1 isso derrubava o TEOF-7.6 no OpenBlocks). O launcher põe uma classe corrigida antes dele no classpath (`src-tauri/src/game/log4j.rs`), sem mexer no .jar original.
 - **O que não abre:** um pack sem o lwjgl3ify 3 ou mais novo. O launcher avisa com uma mensagem clara em vez de abrir e fechar.
 - Padrão: `javaMode: 'bundled'`. Configurações antigas com `'auto'` migram automaticamente.
 - "Usar outro Java (avançado)" (`'custom'`) aceita um caminho próprio, desde que seja Java 21. Com outra versão, o launcher avisa e usa o dele.

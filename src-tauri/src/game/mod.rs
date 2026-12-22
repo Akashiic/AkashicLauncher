@@ -4,11 +4,13 @@
 //! → Forge e bibliotecas → nativos → processo do jogo. O progresso vai para a
 //! interface pelo evento `launch:progress`; os logs, por `launch:logs`.
 
+mod compat;
 pub mod crash;
 pub mod forge;
 pub mod gpu;
 pub mod java;
 pub mod launch;
+mod log4j;
 pub mod minecraft;
 pub mod modpack;
 pub mod net;
@@ -313,6 +315,11 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
         Ok(_) => {}
         Err(e) => log(app, format!("Não deu para aplicar o modo compatibilidade: {e:#}")),
     }
+    match compat::set_openblocks(&p.instance, req.compat_gpu) {
+        Ok(true) => log(app, format!("OpenBlocks: guia com desenho {}.", if req.compat_gpu { "simples (modo compatibilidade)" } else { "avançado" })),
+        Ok(false) => {}
+        Err(e) => log(app, format!("Não deu para ajustar o OpenBlocks: {e:#}")),
+    }
 
     // só nos testes: troca um mod do pack por um jar recém-compilado ("prefixo=caminho")
     #[cfg(test)]
@@ -345,8 +352,11 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
 
     // 4) Forge e bibliotecas
     prog.stage(phase, "Forge 1.7.10");
-    let forge = forge::plan(&net, &prog, &p.mc, &p.instance).await?;
+    let mut forge = forge::plan(&net, &prog, &p.mc, &p.instance).await?;
     let n = net.ensure_all(forge.jobs.clone(), &prog, false, 8).await?;
+    if let Err(e) = log4j::apply(&mut forge.classpath) {
+        log(app, format!("Não deu para corrigir o log4j para o Java 21: {e:#}"));
+    }
     log(app, format!("Forge: {} ({}){}", forge.id, if forge.from_pack { "do modpack" } else { "oficial" }, if n > 0 { format!(", {n} bibliotecas baixadas") } else { String::new() }));
 
     // 5) Nativos e processo
