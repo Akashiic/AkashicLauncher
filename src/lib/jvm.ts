@@ -1,5 +1,5 @@
 /**
- * Flags da JVM para Java 8 + Forge 1.7.10. Fonte única dos presets e das explicações.
+ * Flags da JVM para Java 21 + Forge 1.7.10. Fonte única dos presets e das explicações.
  * O campo de flags é livre (sem restrição): o launcher só avisa, nunca bloqueia.
  */
 export type JvmPresetKey = 'fps' | 'default' | 'low'
@@ -21,7 +21,7 @@ const RAW_PRESETS: Record<JvmPresetKey, { label: string; hint: string; args: str
   },
   default: {
     label: 'Vanilla (Mojang)',
-    hint: 'As mesmas flags do launcher oficial para Java 8.',
+    hint: 'As flags padrão do launcher oficial do Minecraft.',
     args: '-XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 -XX:G1HeapRegionSize=32M',
   },
   low: {
@@ -37,7 +37,7 @@ export const RECOMMENDED_PRESET: JvmPresetKey = 'fps'
 
 /** O que cada flag faz (para a lista "O que cada flag faz"). Chave = nome sem valor. */
 const DOCS: Record<string, string> = {
-  '-XX:+UseG1GC': 'Usa o coletor de lixo G1: pausas curtas e previsíveis, o melhor para o Minecraft no Java 8.',
+  '-XX:+UseG1GC': 'Usa o coletor de lixo G1: pausas curtas e previsíveis, o padrão recomendado para o Minecraft.',
   '-XX:+UnlockExperimentalVMOptions': 'Libera as opções experimentais usadas logo depois (G1NewSizePercent).',
   '-XX:G1NewSizePercent': 'Reserva uma fatia maior da memória para objetos novos — o Minecraft cria muitos, por pouco tempo.',
   '-XX:G1ReservePercent': 'Deixa memória de reserva para evitar coletas de emergência (as travadas longas).',
@@ -49,7 +49,7 @@ const DOCS: Record<string, string> = {
   '-XX:ParallelGCThreads': 'Quantos núcleos o coletor usa nas pausas. Menos núcleos = mais folga para o jogo em PCs fracos.',
   '-XX:ConcGCThreads': 'Quantos núcleos o coletor usa em segundo plano.',
   '-XX:+AlwaysPreTouch': 'Reserva toda a RAM ao abrir: menos travadas depois, mas o jogo demora mais para iniciar.',
-  '-XX:+UseConcMarkSweepGC': 'Coletor CMS (antigo). Obsoleto no Java 8 — prefira o G1.',
+  '-XX:+UseConcMarkSweepGC': 'Coletor CMS: não existe mais no Java 21 e é ignorado. Use o G1.',
   '-Dfml.ignorePatchDiscrepancies': 'O Forge não reclama de diferenças nos patches (comum em modpacks).',
   '-Dfml.ignoreInvalidMinecraftCertificates': 'O Forge não bloqueia por certificados do Minecraft modificados.',
   '-Xmx': 'Memória máxima. Já é definida pelo controle de RAM — escrever aqui sobrescreve o controle.',
@@ -73,11 +73,15 @@ export function describeFlags(args: string): FlagInfo[] {
     })
 }
 
+/** Flags de Java antigo que o Java 21 não tem mais (o launcher faz o Java ignorá-las). */
+const REMOVED_FLAGS = /(^|\s)(-XX:[+-]?(UseConcMarkSweepGC|UseParNewGC|CMS\w*|AggressiveOpts|(Max)?PermSize)\b|-Xincgc\b|-d(64|32)\b)/
+
 /** Avisos (nunca bloqueiam): coisas que costumam dar problema. */
 export function flagWarnings(args: string): string[] {
   const w: string[] = []
   if (/(^|\s)-Xmx/.test(args)) w.push('Tem -Xmx nas flags: ele sobrescreve o controle de RAM acima.')
-  if (/UseG1GC/.test(args) && /UseConcMarkSweepGC|UseParallelGC|UseSerialGC/.test(args)) w.push('Mais de um coletor de lixo ao mesmo tempo: a JVM pode não iniciar.')
+  if (/UseG1GC/.test(args) && /UseParallelGC|UseSerialGC|UseZGC|UseShenandoahGC/.test(args)) w.push('Mais de um coletor de lixo ao mesmo tempo: a JVM pode não iniciar.')
   if (/G1NewSizePercent/.test(args) && !/UnlockExperimentalVMOptions/.test(args)) w.push('G1NewSizePercent precisa de -XX:+UnlockExperimentalVMOptions antes.')
+  if (REMOVED_FLAGS.test(args)) w.push('Há flags do Java 8 que não existem no Java 21: elas são ignoradas.')
   return w
 }

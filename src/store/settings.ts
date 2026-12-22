@@ -3,7 +3,7 @@ import { JVM_PRESETS, RECOMMENDED_PRESET } from '@/lib/jvm'
 import { bridge } from '@/lib/bridge'
 import { audio, type AudioSettings, type ChannelSettings } from '@/audio/AudioManager'
 
-/** 'bundled' = Java 8 Zulu 8u512 incluso no launcher (padrão); 'custom' = caminho escolhido pelo jogador. */
+/** 'bundled' = Java 21 (Zulu) do launcher (padrão); 'custom' = outro Java 21, no caminho escolhido pelo jogador. */
 export type JavaMode = 'bundled' | 'custom'
 export type JvmPreset = 'default' | 'fps' | 'low' | 'custom'
 export type Resolution = '1080p' | '720p' | 'fullscreen' | 'borderless'

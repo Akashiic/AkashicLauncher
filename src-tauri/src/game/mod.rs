@@ -1,6 +1,6 @@
 //! Núcleo do launcher: do clique em JOGAR até a janela do Minecraft 1.7.10 abrir.
 //!
-//! Etapas: Java (Zulu 8u512) → Minecraft 1.7.10 → modpack TEOF- (instala/atualiza)
+//! Etapas: Java 21 (Azul Zulu) → Minecraft 1.7.10 → modpack TEOF- (instala/atualiza)
 //! → Forge e bibliotecas → nativos → processo do jogo. O progresso vai para a
 //! interface pelo evento `launch:progress`; os logs, por `launch:logs`.
 
@@ -166,17 +166,34 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
     };
 
     // 1) Java
-    prog.stage("verifying", "Java 8 (Zulu 8u512)");
-    let java = match req.java_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(custom) => {
-            let pb = PathBuf::from(custom);
-            if !pb.is_file() {
-                bail!("o Java personalizado não foi encontrado: {custom}");
-            }
-            pb
+    prog.stage("verifying", java::LABEL);
+    let mut custom_java = None;
+    if let Some(custom) = req.java_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(custom);
+        if !pb.is_file() {
+            bail!("o Java personalizado não foi encontrado: {custom}");
         }
+        match java::major_version(&pb).await {
+            Some(java::MAJOR) => custom_java = Some(pb),
+            // só o Java 21 abre o jogo: usa o do launcher em vez de falhar
+            other => {
+                let found = other.map_or("de versão desconhecida".to_string(), |v| format!("Java {v}"));
+                log(app, format!("O Java personalizado é {found}, e o jogo precisa do Java {}: usando o do launcher. ({custom})", java::MAJOR));
+                let _ = app.emit("launch:notice", serde_json::json!({
+                    "kind": "warning",
+                    "title": "Java personalizado ignorado",
+                    "body": format!("O caminho escolhido é {found}. O jogo só usa o Java {}, então abrimos com o que vem no launcher.", java::MAJOR),
+                }));
+            }
+        }
+    }
+    let java = match custom_java {
+        Some(j) => j,
         None => java::ensure(&net, &prog, &p.runtime, &p.cache, p.bundled.as_deref()).await?,
     };
+    if java::remove_old_runtimes(&p.runtime).await {
+        log(app, "Java 8 antigo do launcher removido.");
+    }
     log(app, format!("Java: {}", java.display()));
     // Intel HD 2000/3000 no Windows 10: o driver só dá OpenGL acelerado a um Java
     // que não se declara "Windows 10" (modo compatibilidade, placa Intel antiga)
@@ -336,7 +353,7 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
     prog.stage("launching", "Abrindo o Minecraft");
     net.check()?;
     let natives = p.instance.join(".forbidden").join("natives");
-    let (list, dir) = (vanilla.natives.clone(), natives.clone());
+    let (list, dir) = (forge.natives.clone(), natives.clone());
     tokio::task::spawn_blocking(move || launch::extract_natives(&list, &dir)).await??;
     std::fs::create_dir_all(&p.instance)?;
     let cmd = launch::command_line(&launch::Spec {
