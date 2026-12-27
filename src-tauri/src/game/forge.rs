@@ -1,10 +1,17 @@
 //! Forge 1.7.10 no Java 21.
 //!
 //! O Forge 1.7.10 puro só abre no Java 8. Quem o leva ao Java moderno é o mod
-//! lwjgl3ify, que vem no modpack: dentro do .jar dele estão o perfil de abertura
-//! (`version.json`: bibliotecas, LWJGL 3, argumentos do Java) e o `forgePatches`
-//! (substituto do LaunchWrapper + correções do Forge). Lemos os dois direto do mod,
-//! então a versão usada é sempre a mesma do pack, sem nada fixado aqui.
+//! lwjgl3ify, que vem no modpack com o perfil de abertura (bibliotecas, LWJGL 3,
+//! argumentos do Java) e o `forgePatches` (substituto do LaunchWrapper + correções do
+//! Forge). Lemos os dois direto do pack, então a versão usada é sempre a dele, sem nada
+//! fixado aqui. Eles podem estar em dois lugares:
+//!
+//! - dentro do .jar do mod (o lwjgl3ify original, até o TEOF-7.6);
+//! - em `versions/<nome>/<nome>.json` e `libraries/` (do TEOF-7.7 em diante o .jar do mod
+//!   vem enxuto, sem eles; o perfil em `versions/` chegou no TEOF-7.9).
+//!
+//! O pack também traz `patches/` (Prism). Esse perfil não serve aqui: a classe de entrada
+//! dele reorganiza a pasta do jogo.
 //!
 //! O Forge em si continua o do pack (`bin/modpack.jar`, formato Technic) ou, sem
 //! ele, o 10.13.4.1614 oficial.
@@ -86,10 +93,15 @@ pub struct Forge {
     pub from_pack: bool,
 }
 
-/// O que o launcher lê do mod lwjgl3ify.
+/// O que o launcher lê do lwjgl3ify do pack.
 struct Lwjgl3ify {
     profile: Profile,
-    patches: Vec<u8>,
+    /// None = o pack não trouxe uma cópia: baixa pelo endereço do perfil
+    patches: Option<Vec<u8>>,
+}
+
+fn is_patches(l: &Library) -> bool {
+    l.name.contains(":lwjgl3ify:")
 }
 
 fn read_entry(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<Vec<u8>> {
@@ -99,7 +111,37 @@ fn read_entry(zip: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<Ve
     Some(buf)
 }
 
-/// Acha o lwjgl3ify em mods/ (3.x em diante, que traz o perfil dentro do .jar).
+/// Perfil que o pack traz pronto em `versions/<nome>/<nome>.json`, com o forgePatches em `libraries/`.
+fn read_versions(instance: &Path) -> Result<Option<Lwjgl3ify>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(instance.join("versions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join(format!("{}.json", e.file_name().to_string_lossy())))
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    let mut unreadable = None;
+    for file in files {
+        let read = || -> Result<Profile> { Ok(serde_json::from_slice(&std::fs::read(&file)?)?) };
+        let profile = match read() {
+            Ok(p) => p,
+            Err(e) => {
+                unreadable = Some(e.context(format!("lendo o perfil do Java 21 em {}", file.display())));
+                continue;
+            }
+        };
+        // outras versões (ex.: o Minecraft puro) não abrem o pack no Java 21
+        let Some(lib) = profile.libraries.iter().find(|l| is_patches(l)) else { continue };
+        let patches = maven_path(&lib.name)
+            .and_then(|p| p.rsplit('/').next().map(|n| instance.join("libraries").join(n)))
+            .and_then(|p| std::fs::read(p).ok());
+        return Ok(Some(Lwjgl3ify { profile, patches }));
+    }
+    unreadable.map_or(Ok(None), Err)
+}
+
+/// Acha o lwjgl3ify do pack (3.x em diante): perfil dentro do .jar em mods/ ou em versions/.
 fn read_lwjgl3ify(instance: &Path) -> Result<Lwjgl3ify> {
     let mods = instance.join("mods");
     let mut jars: Vec<PathBuf> = [mods.clone(), mods.join("1.7.10")]
@@ -118,11 +160,14 @@ fn read_lwjgl3ify(instance: &Path) -> Result<Lwjgl3ify> {
             continue;
         };
         let profile = serde_json::from_slice(&json).with_context(|| format!("lendo o perfil do Java 21 em {}", jar.display()))?;
-        return Ok(Lwjgl3ify { profile, patches });
+        return Ok(Lwjgl3ify { profile, patches: Some(patches) });
+    }
+    if let (false, Some(found)) = (jars.is_empty(), read_versions(instance)?) {
+        return Ok(found);
     }
     match jars.first() {
         Some(j) => bail!(
-            "o {} do modpack está corrompido ou é antigo demais para o Java 21 (precisa ser o lwjgl3ify 3 ou mais novo); use \"Verificar arquivos\" ou atualize o modpack",
+            "o modpack não trouxe o perfil do Java 21 (nem dentro do {}, nem em versions/); atualize o modpack para a versão mais nova ou use \"Verificar arquivos\"",
             j.file_name().unwrap_or_default().to_string_lossy()
         ),
         None => bail!("este modpack não traz o mod lwjgl3ify, que faz o Minecraft 1.7.10 abrir no Java 21; atualize o modpack para a versão mais nova"),
@@ -148,18 +193,25 @@ pub async fn plan(net: &Net, prog: &Progress, mc_root: &Path, instance: &Path) -
     let Lwjgl3ify { profile, patches } = tokio::task::spawn_blocking(move || read_lwjgl3ify(&inst)).await??;
 
     // 1) forgePatches: precisa vir antes do Forge no classpath
-    let is_patches = |l: &Library| l.name.contains(":lwjgl3ify:");
     let is_forge = |l: &Library| l.name.starts_with("net.minecraftforge:forge:") || l.name.starts_with("net.minecraftforge:minecraftforge:");
-    let rel = profile.libraries.iter().find(|l| is_patches(l)).and_then(|l| maven_path(&l.name)).unwrap_or_else(|| "lwjgl3ify-forgePatches.jar".into());
-    let patches_jar = libdir.join(rel);
-    if tokio::fs::read(&patches_jar).await.ok().as_deref() != Some(&patches[..]) {
-        if let Some(p) = patches_jar.parent() {
-            tokio::fs::create_dir_all(p).await?;
+    let mut jobs = Vec::new();
+    let patches_jar = if let Some(patches) = patches {
+        let rel = profile.libraries.iter().find(|l| is_patches(l)).and_then(|l| maven_path(&l.name)).unwrap_or_else(|| "lwjgl3ify-forgePatches.jar".into());
+        let path = libdir.join(rel);
+        if tokio::fs::read(&path).await.ok().as_deref() != Some(&patches[..]) {
+            if let Some(p) = path.parent() {
+                tokio::fs::create_dir_all(p).await?;
+            }
+            let tmp = path.with_extension("tmp");
+            tokio::fs::write(&tmp, &patches).await?;
+            tokio::fs::rename(&tmp, &path).await.context("preparando o Forge para o Java 21")?;
         }
-        let tmp = patches_jar.with_extension("tmp");
-        tokio::fs::write(&tmp, &patches).await?;
-        tokio::fs::rename(&tmp, &patches_jar).await.context("preparando o Forge para o Java 21")?;
-    }
+        path
+    } else {
+        let mut lib = resolve_libraries(profile.libraries.iter().filter(|l| is_patches(l)), &libdir)?;
+        jobs.append(&mut lib.jobs);
+        lib.classpath.pop().context("o perfil do Java 21 do modpack não diz onde baixar o lwjgl3ify")?
+    };
 
     // 2) o Forge: do pack ou o oficial
     let pack_jar = instance.join("bin").join("modpack.jar");
@@ -184,6 +236,7 @@ pub async fn plan(net: &Net, prog: &Progress, mc_root: &Path, instance: &Path) -
     let libs = resolve_libraries(profile.libraries.iter().filter(|l| !is_patches(l) && !is_forge(l)), &libdir)?;
     let mut classpath = vec![patches_jar, jar];
     classpath.extend(libs.classpath);
+    jobs.extend(libs.jobs);
 
     let mut jvm_args = resolve_args(profile.arguments.jvm);
     if from_pack {
@@ -196,7 +249,13 @@ pub async fn plan(net: &Net, prog: &Progress, mc_root: &Path, instance: &Path) -
         }
     }
 
-    Ok(Forge { id: profile.id, main_class: profile.main_class, game_args: resolve_args(profile.arguments.game), jvm_args, classpath, natives: libs.natives, jobs: libs.jobs, from_pack })
+    Ok(Forge { id: profile.id, main_class: profile.main_class, game_args: resolve_args(profile.arguments.game), jvm_args, classpath, natives: libs.natives, jobs, from_pack })
+}
+
+/// Para o teste do release publicado: o pack em `instance` tem como abrir no Java 21?
+#[cfg(test)]
+pub(crate) fn check_pack(instance: &Path) -> Result<String> {
+    read_lwjgl3ify(instance).map(|l| format!("{} ({})", l.profile.id, l.profile.main_class))
 }
 
 #[cfg(test)]
@@ -251,6 +310,36 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f.classpath[0]).unwrap(), "patches");
         assert_eq!(f.classpath[1], inst.join("bin/modpack.jar"));
         assert_eq!(f.classpath.len(), 3);
+        assert_eq!(f.jobs.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Do TEOF-7.7 em diante o .jar do mod vem sem o perfil e sem o forgePatches.
+    #[tokio::test]
+    async fn perfil_do_java_21_vem_de_versions_quando_o_mod_e_enxuto() {
+        let dir = temp("versions");
+        let inst = dir.join("inst");
+        jar(&inst.join("mods/lwjgl3ify-3.1.2.jar"), &[(&format!("{PROFILE_DIR}Relauncher.class"), "x")]);
+        std::fs::write(inst.join("bin/modpack.jar"), "forge do pack").unwrap();
+        for (name, json) in [("1.7.10", r#"{"id":"1.7.10","mainClass":"puro.Main","arguments":{},"libraries":[]}"#), ("Quebrado", "{"), ("TEOF", PROFILE)] {
+            std::fs::create_dir_all(inst.join("versions").join(name)).unwrap();
+            std::fs::write(inst.join(format!("versions/{name}/{name}.json")), json).unwrap();
+        }
+        let net = Net::new(Default::default()).unwrap();
+
+        // sem a cópia do pack: o forgePatches entra na lista de downloads
+        let f = plan(&net, &Progress::default(), &dir.join("mc"), &inst).await.unwrap();
+        assert_eq!(f.main_class, "rfb.Main");
+        assert!(f.classpath[0].ends_with("lwjgl3ify-3.1.2-forgePatches.jar"));
+        assert_eq!(f.jobs.len(), 2);
+        assert_eq!(f.jobs[0].path, f.classpath[0]);
+
+        // com a cópia do pack: nada a baixar além das outras bibliotecas
+        std::fs::create_dir_all(inst.join("libraries")).unwrap();
+        std::fs::write(inst.join("libraries/lwjgl3ify-3.1.2-forgePatches.jar"), "patches do pack").unwrap();
+        let f = plan(&net, &Progress::default(), &dir.join("mc"), &inst).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&f.classpath[0]).unwrap(), "patches do pack");
+        assert_eq!(f.classpath[1], inst.join("bin/modpack.jar"));
         assert_eq!(f.jobs.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
