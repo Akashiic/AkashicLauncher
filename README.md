@@ -167,7 +167,7 @@ Tudo em `src-tauri/src/game/`; a interface só recebe eventos (`launch:progress`
 | 1. Java | Zulu 21 da Azul no 1º uso, **SHA-256 fixado** no código; extraído em `runtime/zulu-21`. O Java 8 baixado por versões antigas do launcher é apagado | `java.rs` |
 | 2. Minecraft 1.7.10 | JSON da versão (SHA-1 fixado), client.jar, assets (16 downloads paralelos, cada arquivo conferido pelo SHA-1) e o XML de log da Mojang que corrige o **Log4Shell** | `minecraft.rs` |
 | 3. Modpack | 1ª vez: baixa o `.zip` do release mais novo inteiro (com **retomada**, tamanho e SHA-256 do GitHub conferidos) e extrai. Depois: **atualizador incremental** (veja abaixo). **Mantém** `options.txt`, `optionsnf.txt`, `servers.dat`, `saves/` e os mapas do JourneyMap. Aceita o .zip com ou sem uma pasta raiz | `modpack.rs`, `zipremote.rs` |
-| 4. Forge | formato Technic: usa o `bin/modpack.jar` do pack (e o `version.json` dele); sem ele, o Forge 10.13.4.1614 oficial (SHA-1 fixado). As bibliotecas (LWJGL 3, RetroFuturaBootstrap, Scala...), as flags e a classe de entrada vêm do perfil que o **lwjgl3ify** do pack traz dentro do .jar; é ele que faz o Forge 1.7.10 abrir no Java 21 | `forge.rs` |
+| 4. Forge | formato Technic: usa o `bin/modpack.jar` do pack (e o `version.json` dele); sem ele, o Forge 10.13.4.1614 oficial (SHA-1 fixado). As bibliotecas (LWJGL 3, RetroFuturaBootstrap, Scala...), as flags e a classe de entrada vêm do perfil do **lwjgl3ify** que o pack traz (dentro do .jar do mod ou, nos packs novos, em `versions/` e `libraries/`); é ele que faz o Forge 1.7.10 abrir no Java 21 | `forge.rs` |
 | 5. Jogo | extrai os nativos, monta o classpath (os patches do lwjgl3ify primeiro), inicia `javaw` sem console, converte o log XML em linhas legíveis, detecta a janela do jogo (vai para a bandeja) e o fechamento (o launcher volta e procura atualizações) | `launch.rs` |
 
 ### Atualizador do modpack
@@ -199,7 +199,7 @@ O launcher **não vem com modpack nenhum**: o primeiro JOGAR instala a versão m
 
 O launcher usa **só o Java 21**: Azul Zulu 21.0.13.1, 64-bit. O Java 8 não é mais baixado nem aceito. Tudo sobre o runtime fica em `src/lib/java.ts` (interface) e `src-tauri/src/game/java.rs` (download).
 
-- **Por que funciona no 1.7.10:** o Forge 1.7.10 puro só abre no Java 8. O modpack traz o mod **lwjgl3ify** (3.x), que troca o LaunchWrapper pelo RetroFuturaBootstrap e o LWJGL 2 pelo LWJGL 3. O launcher lê o perfil de dentro do próprio mod (`src-tauri/src/game/forge.rs`), então as versões sempre combinam com o pack.
+- **Por que funciona no 1.7.10:** o Forge 1.7.10 puro só abre no Java 8. O modpack traz o mod **lwjgl3ify** (3.x), que troca o LaunchWrapper pelo RetroFuturaBootstrap e o LWJGL 2 pelo LWJGL 3. O launcher lê o perfil de dentro do próprio mod ou, quando ele vem enxuto (TEOF-7.7 em diante), de `versions/<nome>/<nome>.json` no pack (`src-tauri/src/game/forge.rs`), então as versões sempre combinam com o pack.
 - **log4j:** o log4j do 1.7.10 fecha o jogo no Java 21 quando um mod só queria registrar um erro (em placas com OpenGL 3.1 isso derrubava o TEOF-7.6 no OpenBlocks). O launcher põe uma classe corrigida antes dele no classpath (`src-tauri/src/game/log4j.rs`), sem mexer no .jar original.
 - **O que não abre:** um pack sem o lwjgl3ify 3 ou mais novo. O launcher avisa com uma mensagem clara em vez de abrir e fechar.
 - Padrão: `javaMode: 'bundled'`. Configurações antigas com `'auto'` migram automaticamente.

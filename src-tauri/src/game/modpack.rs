@@ -1118,6 +1118,23 @@ mod tests {
         let forge = mapped.iter().any(|(r, _)| r == "bin/modpack.jar");
         println!("Depois do mapeamento: {mods} mod(s) em mods/ · bin/modpack.jar: {forge}");
         assert!(mods > 0, "nenhum mod em mods/ depois do mapeamento: o launcher abriria o Forge puro");
+
+        // o perfil do Java 21 já mudou de lugar dentro do pack: baixa só os arquivos dele e lê
+        let dir = std::env::temp_dir().join(format!("forbidden-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wanted = |r: &str| (r.starts_with("mods/") && r.to_lowercase().contains("lwjgl3ify")) || r.starts_with("versions/") || r.contains("forgePatches");
+        let (rels, entries): (Vec<String>, Vec<Entry>) = mapped.into_iter().filter(|(r, _)| wanted(r)).unzip();
+        let by_name: HashMap<String, String> = entries.iter().map(|e| e.name.clone()).zip(rels).collect();
+        zipremote::fetch_entries(&net, url, index.total, entries, &Progress::default(), |e, data| {
+            let path = dir.join(&by_name[&e.name]);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            Ok(std::fs::write(path, data)?)
+        })
+        .await
+        .expect("não deu para baixar o lwjgl3ify do pack");
+        let profile = super::super::forge::check_pack(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("Perfil do Java 21: {}", profile.expect("o launcher não consegue abrir este release no Java 21"));
     }
 
     #[test]
