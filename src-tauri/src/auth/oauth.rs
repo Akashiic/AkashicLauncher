@@ -98,7 +98,11 @@ impl Loopback {
             let (mut sock, target) = tokio::select! {
                 _ = &mut deadline => return Err(Failure::new("timeout", "O login no navegador demorou demais. Tente de novo.")),
                 r = self.accept() => {
-                    let mut sock = r.map_err(|e| Failure::other(e.to_string()))?;
+                    // conexão desfeita antes de ser aceita: o login continua esperando a próxima
+                    let Ok(mut sock) = r else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
                     open.push(async move {
                         let target = read_target(&mut sock).await;
                         (sock, target)

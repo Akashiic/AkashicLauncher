@@ -172,8 +172,8 @@ export function PerformanceTab() {
                       aria-label="Caminho do Java"
                       className="h-10 flex-1 rounded-xl border border-line bg-bg/70 px-3 font-mono text-xs text-fg placeholder:text-subtle focus:border-accent focus:outline-none"
                     />
-                    <Button size="md" icon={<FolderSearch size={14} />} onClick={() => toast({ kind: 'info', title: 'Caminho do Java', body: 'Cole no campo o caminho completo do javaw.exe (Java 21).' })}>
-                      Procurar
+                    <Button size="md" icon={<FolderSearch size={14} />} onClick={() => toast({ kind: 'info', title: 'Onde fica o Java', body: 'Abra a pasta do Java 21, entre em bin, clique no javaw.exe com Shift + botão direito, escolha "Copiar como caminho" e cole no campo.' }, 9000)}>
+                      Como achar
                     </Button>
                   </div>
                   <div className="mt-2 flex items-start gap-2 text-xs text-warning">

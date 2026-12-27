@@ -59,6 +59,7 @@ pub async fn launcher_install_update(app: AppHandle, pending: State<'_, PendingU
     // instalar reinicia o launcher: não pode cortar um JOGAR no meio, nem deixar um
     // começar durante o download
     let _busy = crate::game::begin(&game)?;
+    crate::game::no_leftover_game(&app)?;
     // continua pendente até dar certo: se a internet cair, o botão funciona de novo
     let update = pending.0.lock().unwrap().clone().ok_or("Nenhuma atualização pendente.")?;
     let progress_app = app.clone();

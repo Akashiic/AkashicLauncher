@@ -5,6 +5,7 @@ import { useModpack, useModpackState } from '@/store/modpack'
 import { formatMB, RELEASES_PAGE } from '@/lib/modpack'
 import { bridge } from '@/lib/bridge'
 import { audio } from '@/audio/AudioManager'
+import { toast } from '@/store/toasts'
 import { Button } from '@/components/ui/Button'
 import { cn, EASE } from '@/lib/cn'
 
@@ -46,7 +47,7 @@ export function ModpackVersions() {
           <Button size="sm" icon={<RefreshCw size={13} className={cn(status === 'checking' && 'animate-spin')} />} disabled={status === 'checking'} onClick={() => void check()}>
             Procurar atualizações
           </Button>
-          <Button size="sm" variant="ghost" icon={<ExternalLink size={13} />} onClick={() => void bridge.shell.openExternal(RELEASES_PAGE)}>
+          <Button size="sm" variant="ghost" icon={<ExternalLink size={13} />} onClick={() => void bridge.shell.openExternal(RELEASES_PAGE).catch((e) => toast({ kind: 'error', title: 'Não deu para abrir o navegador', body: String(e) }))}>
             GitHub
           </Button>
         </div>

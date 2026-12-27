@@ -250,7 +250,7 @@ O login é um **painel dentro da coluna de comando** (`src/components/account/Ac
 
 ## Skin
 
-Clique no jogador (rodapé da coluna) para abrir o painel **Skin**: boneco 3D (arraste para girar, andar/parado), envio de `.png` por clique ou arrastando, e aplicação.
+Clique no jogador (rodapé da coluna) para abrir o painel **Skin**: boneco 3D (arraste para girar, andar/parado), escolha do `.png` por clique ou arrastando, e aplicação no perfil. A skin vale só para o launcher: o envio para o jogo ainda não existe.
 
 - Formato da 1.7.10: modelo clássico 64×32. Skins 64×64 são aceitas, mas o preview mostra como o jogo exibe (sem a segunda camada, lado esquerdo espelhado). Sem braço fino (Alex).
 - Visualizador próprio em `src/scene/SkinModel.ts` (usa o Three.js do launcher); validação e skin padrão "Forbidden" em `src/lib/skin.ts`.

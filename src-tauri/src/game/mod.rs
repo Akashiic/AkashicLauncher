@@ -163,10 +163,21 @@ pub fn begin<'a>(state: &'a GameState) -> Result<Busy<'a>, String> {
 }
 
 /// Impede mexer nos arquivos com o jogo aberto por uma sessão anterior do launcher.
-fn no_leftover_game<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+pub fn no_leftover_game<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     match paths(app) {
         Ok(p) if launch::still_running(&p.instance) => Err("O Minecraft ainda está aberto (iniciado antes de o launcher ser reaberto). Feche o jogo e tente de novo.".into()),
         _ => Ok(()),
+    }
+}
+
+/// Mensagem para o jogador: o disco cheio é dito com todas as letras (o erro do sistema
+/// vem em inglês ou só com um número).
+fn friendly(e: &anyhow::Error) -> String {
+    let full = e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(|io| io.kind() == std::io::ErrorKind::StorageFull);
+    if full {
+        format!("o disco está cheio; libere alguns GB e tente de novo ({e:#})")
+    } else {
+        format!("{e:#}")
     }
 }
 
@@ -174,7 +185,7 @@ fn report<R: Runtime>(app: &AppHandle<R>, e: anyhow::Error) -> String {
     if net::is_cancelled(&e) {
         return "cancelado".into();
     }
-    let msg = format!("{e:#}");
+    let msg = friendly(&e);
     log(app, format!("ERRO: {msg}"));
     msg
 }
@@ -203,7 +214,11 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
     // conta original: token do Minecraft do cofre (renovado se preciso) antes de baixar qualquer coisa
     let access_token = if req.account.kind == "microsoft" {
         prog.stage("verifying", "Conta Microsoft");
-        Some(crate::auth::launch_token(app, &req.account.uuid).await?)
+        // em outra tarefa: CANCELAR responde na hora, e uma renovação já começada termina e
+        // grava a sessão nova
+        let (app, uuid) = (app.clone(), req.account.uuid.clone());
+        let token = tokio::spawn(async move { crate::auth::launch_token(&app, &uuid).await });
+        Some(net.or_cancel(token).await???)
     } else {
         None
     };
@@ -211,7 +226,8 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
     // 1) Java
     prog.stage("verifying", java::LABEL);
     let mut custom_java = None;
-    if let Some(custom) = req.java_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    // "Copiar como caminho", no Windows, põe aspas em volta
+    if let Some(custom) = req.java_path.as_deref().map(|s| s.trim().trim_matches('"').trim()).filter(|s| !s.is_empty()) {
         let pb = PathBuf::from(custom);
         if !pb.is_file() {
             bail!("o Java personalizado não foi encontrado: {custom}");
@@ -240,7 +256,7 @@ async fn play<R: Runtime>(app: &AppHandle<R>, state: &GameState, req: PlayReques
     log(app, format!("Java: {}", java.display()));
     // Intel HD 2000/3000 no Windows 10: o driver só dá OpenGL acelerado a um Java
     // que não se declara "Windows 10" (modo compatibilidade, placa Intel antiga)
-    let java = if req.compat_gpu && cfg!(windows) && gpu::detect().gpus.iter().any(|g| g.legacy) {
+    let java = if req.compat_gpu && cfg!(windows) && gpu::detect_soon().await.gpus.iter().any(|g| g.legacy) {
         match java::legacy_gl_java(&java) {
             Ok(copy) if copy != java => {
                 log(app, format!("Placa Intel antiga: usando {} (cópia do Java sem a marca de Windows 10, que o driver da Intel HD 2000/3000 recusa).", copy.display()));
@@ -502,10 +518,19 @@ pub async fn game_verify(app: AppHandle, state: State<'_, GameState>, pack: Opti
     async {
         let p = paths(&app)?;
         let net = Net::new(state.cancel.clone())?;
+        let mut repaired = 0;
+        progress.stage("verifying", java::LABEL);
+        let runtime = p.runtime.clone();
+        if tokio::task::spawn_blocking(move || java::is_damaged(&runtime)).await? {
+            log(&app, "O Java do launcher está com arquivos faltando ou corrompidos: baixando de novo.");
+            java::discard(&p.runtime).await;
+            java::ensure(&net, &progress, &p.runtime, &p.cache, p.bundled.as_deref()).await?;
+            repaired += 1;
+        }
         progress.stage("verifying", "Minecraft 1.7.10");
         let vanilla = minecraft::plan(&net, &progress, &p.mc).await?;
         let mut checked = vanilla.jobs.len();
-        let mut repaired = net.ensure_all(vanilla.jobs, &progress, true, 8).await?;
+        repaired += net.ensure_all(vanilla.jobs, &progress, true, 8).await?;
         let mut damaged = 0;
         // arquivos do modpack: CRC-32 de cada um (exceto configs, que o jogador pode editar)
         modpack::recover(&p.instance);
@@ -543,6 +568,13 @@ pub async fn game_verify(app: AppHandle, state: State<'_, GameState>, pack: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disco_cheio_vira_uma_mensagem_clara() {
+        let full = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::StorageFull)).context("extraindo o modpack");
+        assert!(friendly(&full).starts_with("o disco está cheio"));
+        assert_eq!(friendly(&anyhow::anyhow!("outro")), "outro");
+    }
 
     #[test]
     fn fechar_enquanto_o_java_abre_nao_deixa_o_jogo_escapar() {
