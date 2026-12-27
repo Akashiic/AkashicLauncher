@@ -9,6 +9,7 @@ use tokio::fs;
 
 use super::net::Net;
 use super::progress::Progress;
+use super::zipremote;
 
 /// Versão maior exigida (vale também para o Java personalizado).
 pub const MAJOR: u32 = 21;
@@ -126,6 +127,73 @@ pub async fn remove_old_runtimes(runtime_root: &Path) -> bool {
     removed
 }
 
+/// Arquivos que todo Java precisa ter (para instalações sem a lista completa).
+fn has_essentials(java: &Path) -> bool {
+    let Some(home) = java.parent().and_then(Path::parent) else { return false };
+    let jvm = if cfg!(windows) {
+        "bin/server/jvm.dll"
+    } else if cfg!(target_os = "macos") {
+        "lib/server/libjvm.dylib"
+    } else {
+        "lib/server/libjvm.so"
+    };
+    ["lib/modules", "lib/jvm.cfg", jvm].iter().all(|f| std::fs::metadata(home.join(f)).is_ok_and(|m| m.is_file() && m.len() > 0))
+}
+
+/// Uma linha por arquivo do Java extraído: `crc32 tamanho caminho`.
+fn manifest(dir: &Path) -> Result<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut String) -> Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            // links simbólicos (Linux/macOS) apontam para arquivos que já estão na lista
+            let kind = e.file_type()?;
+            if kind.is_dir() {
+                walk(root, &e.path(), out)?;
+            } else if kind.is_file() {
+                let rel = e.path().strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+                out.push_str(&format!("{:08x} {} {rel}\n", zipremote::crc32_file(&e.path())?, e.metadata()?.len()));
+            }
+        }
+        Ok(())
+    }
+    let mut out = String::new();
+    walk(dir, dir, &mut out)?;
+    Ok(out)
+}
+
+/// O Java instalado em `dest` está inteiro? O antivírus às vezes apaga uma DLL dele e o jogo
+/// deixa de abrir. Rápido: confere os tamanhos. `deep`: confere também o CRC-32.
+/// `marker` traz o endereço do pacote e, a partir da segunda linha, a lista de arquivos.
+fn intact(dest: &Path, marker: &str, url: &str, deep: bool) -> Option<PathBuf> {
+    let mut lines = marker.lines();
+    if lines.next()?.trim() != url {
+        return None;
+    }
+    let ok = lines.filter(|l| !l.is_empty()).all(|l| {
+        let mut p = l.splitn(3, ' ');
+        let (Some(crc), Some(size), Some(rel)) = (p.next(), p.next(), p.next()) else { return false };
+        let path = dest.join(rel);
+        std::fs::metadata(&path).is_ok_and(|m| m.is_file() && size.parse() == Ok(m.len()))
+            && (!deep || zipremote::crc32_file(&path).is_ok_and(|c| u32::from_str_radix(crc, 16) == Ok(c)))
+    });
+    find_java(dest).filter(|java| ok && has_essentials(java))
+}
+
+fn marker_of(runtime_root: &Path) -> PathBuf {
+    runtime_root.join(RUNTIME_DIR).join(".forbidden-ok")
+}
+
+/// Para "Verificar arquivos": há um Java baixado pelo launcher, e ele está estragado?
+pub fn is_damaged(runtime_root: &Path) -> bool {
+    let Some(pkg) = package() else { return false };
+    std::fs::read_to_string(marker_of(runtime_root)).is_ok_and(|m| intact(&runtime_root.join(RUNTIME_DIR), &m, pkg.url, true).is_none())
+}
+
+/// O Java instalado não vale mais: o próximo `ensure` baixa de novo.
+pub async fn discard(runtime_root: &Path) {
+    let _ = fs::remove_file(marker_of(runtime_root)).await;
+}
+
 /// Garante o Java 21 e devolve o caminho do executável.
 pub async fn ensure(net: &Net, prog: &Progress, runtime_root: &Path, cache: &Path, bundled: Option<&Path>) -> Result<PathBuf> {
     // 1) runtime que veio no instalador
@@ -138,10 +206,10 @@ pub async fn ensure(net: &Net, prog: &Progress, runtime_root: &Path, cache: &Pat
         bail!("este sistema não tem um pacote do Java 21; escolha um Java 21 instalado nas configurações");
     };
     let dest = runtime_root.join(RUNTIME_DIR);
-    let marker = dest.join(".forbidden-ok");
-    // 2) já baixado antes
-    if fs::read_to_string(&marker).await.is_ok_and(|s| s.trim() == pkg.url) {
-        if let Some(exe) = find_java(&dest) {
+    let marker = marker_of(runtime_root);
+    // 2) já baixado antes, e inteiro
+    if let Ok(text) = fs::read_to_string(&marker).await {
+        if let Some(exe) = intact(&dest, &text, pkg.url, false) {
             return Ok(exe);
         }
     }
@@ -177,7 +245,12 @@ pub async fn ensure(net: &Net, prog: &Progress, runtime_root: &Path, cache: &Pat
     let _ = fs::remove_dir_all(&tmp).await;
     let _ = fs::remove_file(&archive).await;
     let exe = find_java(&dest).context("executável do Java não encontrado no pacote")?;
-    fs::write(&marker, pkg.url).await?;
+    if !has_essentials(&exe) {
+        bail!("o Java foi extraído incompleto; veja se o antivírus está bloqueando a pasta {} e tente de novo", dest.display());
+    }
+    let dir = dest.clone();
+    let files = tokio::task::spawn_blocking(move || manifest(&dir)).await??;
+    fs::write(&marker, format!("{}\n{files}", pkg.url)).await?;
     Ok(exe)
 }
 
@@ -303,6 +376,32 @@ mod tests {
         for (v, m) in [("\"21.0.13.1\"", Some(21)), ("21", Some(21)), ("21-ea", Some(21)), ("1.8.0_512", Some(8)), ("17.0.9\" 2023-10-17", Some(17)), ("", None), ("abc", None)] {
             assert_eq!(parse_major(v), m, "{v}");
         }
+    }
+
+    #[test]
+    fn java_estragado_pelo_antivirus_e_percebido() {
+        let root = std::env::temp_dir().join(format!("forbidden-jre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let jvm = if cfg!(windows) { "bin/server/jvm.dll" } else if cfg!(target_os = "macos") { "lib/server/libjvm.dylib" } else { "lib/server/libjvm.so" };
+        let exe = format!("bin/{}", exe_name());
+        for f in [exe.as_str(), jvm, "lib/modules", "lib/jvm.cfg", "lib/net.dll"] {
+            std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            std::fs::write(root.join(f), f).unwrap();
+        }
+        let url = "https://exemplo/java.zip";
+        let full = format!("{url}\n{}", manifest(&root).unwrap());
+        assert!(intact(&root, &full, url, true).is_some());
+        assert!(intact(&root, &full, "outro pacote", false).is_none());
+        // mesmo tamanho, conteúdo trocado: só a conferência completa vê
+        std::fs::write(root.join("lib/net.dll"), "lib/net.dlX").unwrap();
+        assert!(intact(&root, &full, url, false).is_some() && intact(&root, &full, url, true).is_none());
+        std::fs::remove_file(root.join("lib/net.dll")).unwrap();
+        assert!(intact(&root, &full, url, false).is_none());
+        // instalado por uma versão antiga do launcher (sem a lista): vale o essencial
+        assert!(intact(&root, url, url, true).is_some());
+        std::fs::remove_file(root.join(jvm)).unwrap();
+        assert!(intact(&root, url, url, false).is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

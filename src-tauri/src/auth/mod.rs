@@ -156,7 +156,11 @@ async fn chain(client: &reqwest::Client, ep: &Endpoints, tokens: oauth::Tokens, 
 /// Sessão com token do Minecraft válido por pelo menos 10 minutos. Renova pela
 /// Microsoft quando precisa e devolve o perfil atualizado nesse caso.
 async fn ensure(client: &reqwest::Client, ep: &Endpoints, vault: &Vault, client_id: &str, uuid: &str) -> Result<(Session, Option<xbox::Profile>), Failure> {
-    let saved = vault.get(uuid).ok_or_else(Failure::relogin)?;
+    let saved = vault
+        .find(uuid)
+        // o cofre existe, mas está travado agora (antivírus, backup): a sessão não expirou
+        .map_err(|e| Failure::other(format!("Não deu para ler a sessão salva: {e:#}. Tente de novo.")))?
+        .ok_or_else(Failure::relogin)?;
     if saved.mc_expires_at > now() + 600 {
         return Ok((saved, None));
     }

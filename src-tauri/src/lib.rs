@@ -11,7 +11,15 @@ mod store;
 mod system;
 mod updater;
 
-use std::{fs, path::PathBuf, sync::Mutex};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
 
 use tauri::{
     image::Image,
@@ -25,6 +33,47 @@ use tauri_plugin_opener::OpenerExt;
 struct Tray {
     icon: TrayIcon<Wry>,
     stop_game: MenuItem<Wry>,
+}
+
+/// A janela já apareceu alguma vez? Ela nasce oculta e quem a mostra é a interface.
+static SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Se a interface não carregar (WebView com defeito), a janela ficaria oculta para sempre e
+/// abrir o launcher pareceria não fazer nada: depois de um tempo ela aparece de qualquer jeito.
+fn show_if_stuck(app: AppHandle) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(12));
+        let visible = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false));
+        if !visible && !SHOWN.load(Ordering::Relaxed) {
+            eprintln!("[janela] a interface não respondeu: mostrando a janela mesmo assim");
+            show_launcher(&app);
+        }
+    });
+}
+
+/// Sem o WebView2 (Windows 10 enxuto, ou desinstalado) não há como desenhar a janela: avisa
+/// com uma caixa do próprio Windows em vez de fechar em silêncio.
+#[cfg(windows)]
+fn has_webview() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    }
+    if tauri::webview_version().is_ok() {
+        return true;
+    }
+    let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain([0]).collect::<Vec<u16>>();
+    let text = wide("O launcher precisa do Microsoft Edge WebView2, que não está instalado neste PC.\n\nAbra o ForbiddenSeries-Setup.exe de novo (ele instala o WebView2) ou baixe em:\nhttps://developer.microsoft.com/microsoft-edge/webview2");
+    let caption = wide("Forbidden Series");
+    // SAFETY: textos UTF-16 terminados em zero, vivos durante a chamada; 0x10 = ícone de erro.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10) };
+    false
+}
+
+#[cfg(not(windows))]
+fn has_webview() -> bool {
+    true
 }
 
 /// Mostra e foca o launcher (bandeja, segunda instância ou fim do jogo).
@@ -164,6 +213,9 @@ fn create_tray(app: &AppHandle) -> tauri::Result<Tray> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if !has_webview() {
+        return;
+    }
     tauri::Builder::default()
         // abrir o launcher de novo só traz a janela existente para frente
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_launcher(app)))
@@ -177,6 +229,9 @@ pub fn run() {
         .on_window_event(|win, event| {
             if win.label() == "main" && matches!(event, WindowEvent::Focused(_) | WindowEvent::Resized(_)) {
                 let visible = win.is_visible().unwrap_or(true) && !win.is_minimized().unwrap_or(false);
+                if visible {
+                    SHOWN.store(true, Ordering::Relaxed);
+                }
                 let _ = win.app_handle().emit("window:visible", visible);
             }
         })
@@ -187,6 +242,7 @@ pub fn run() {
             if let Some(w) = app.get_webview_window("main") {
                 frame::apply(&w);
             }
+            show_if_stuck(app.handle().clone());
             let tray = match create_tray(app.handle()) {
                 Ok(t) => Some(t),
                 Err(e) => {

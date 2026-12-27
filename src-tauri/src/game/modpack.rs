@@ -79,8 +79,15 @@ fn is_keep(rel: &str) -> bool {
     KEEP_IF_EXISTS.contains(&rel) || KEEP_DIRS.iter().any(|d| rel.starts_with(d))
 }
 
+/// Partes do jogo em si: os .json daqui (ex.: o perfil do Java 21 em `versions/`) não são
+/// configs do jogador, e um deles corrompido impede o jogo de abrir.
+const GAME_DIRS: &[&str] = &["versions/", "libraries/", "bin/", "patches/"];
+
 /// Configs: o jogador pode editar. Só são trocadas quando o pack muda o arquivo.
 fn is_config(rel: &str) -> bool {
+    if GAME_DIRS.iter().any(|d| rel.starts_with(d)) {
+        return false;
+    }
     rel.starts_with("config/") || rel.ends_with(".cfg") || rel.ends_with(".txt") || rel.ends_with(".json") || rel.ends_with(".properties")
 }
 
@@ -708,8 +715,9 @@ async fn install_full(net: &Net, prog: &Arc<Progress>, instance: &Path, cache: &
     let zip_for_task = zip_path.clone();
     let prog_task = prog.clone();
     let done = tokio::task::spawn_blocking(move || extract(&cancel_net, &prog_task, &zip_for_task, &instance, &info)).await?;
-    // cancelado: o .zip conferido fica para a próxima vez não baixar tudo de novo
-    if !done.as_ref().is_err_and(super::net::is_cancelled) {
+    // cancelado, disco cheio, arquivo em uso: o .zip conferido fica para a próxima vez não
+    // baixar tudo de novo (sem SHA-256 ele não seria reaproveitado)
+    if done.is_ok() || pack.sha256.is_none() {
         let _ = tokio::fs::remove_file(&zip_path).await;
     }
     done.context("extraindo o modpack")?;
@@ -749,8 +757,14 @@ fn extract(net: &Net, prog: &Progress, zip_path: &Path, instance: &Path, pack: &
     }
     for f in before.paths.iter().filter(|f| !new_files.contains(*f) && !is_keep(f)) {
         if let Some(rel) = safe_rel(f) {
-            let _ = std::fs::remove_file(instance.join(&rel));
-            let _ = std::fs::remove_file(instance.join(format!("{rel}{COMPAT_OFF}")));
+            for path in [instance.join(&rel), instance.join(format!("{rel}{COMPAT_OFF}"))] {
+                let removed = std::fs::remove_file(&path);
+                // um mod antigo que ficasse ao lado do novo impediria o Forge de abrir: para
+                // aqui, com o estado anterior ainda gravado, e a próxima vez tenta de novo
+                if let (Err(e), true) = (removed, rel.starts_with("mods/") && path.is_file()) {
+                    return Err(anyhow::Error::new(e).context(format!("não deu para tirar {rel}, de uma versão anterior do modpack; feche o Minecraft (e o antivírus, se ele estiver examinando a pasta) e tente de novo")));
+                }
+            }
         }
     }
     // se a extração parar no meio, a próxima ainda sabe tudo que o pack pôs na pasta
@@ -932,6 +946,7 @@ mod tests {
         assert!(!is_keep("mods/a.jar"));
         assert!(is_config("config/forge.cfg"));
         assert!(!is_config("mods/a.jar"));
+        assert!(!is_config("versions/TEOF/TEOF.json") && !is_config("bin/version.json"));
     }
 
     #[test]
@@ -1068,6 +1083,54 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("config/a.cfg")).unwrap(), b"editado pelo jogador");
         assert_eq!(std::fs::read(dir.join("config/b.cfg")).unwrap(), b"b3");
         assert!(!installing_file(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn perfil_do_java_21_corrompido_e_reparado() {
+        let dir = pasta("perfil");
+        let good = br#"{"id":"TEOF"}"#;
+        let entries = ["versions/TEOF/TEOF.json", "config/a.json"].map(|p| {
+            std::fs::create_dir_all(dir.join(p).parent().unwrap()).unwrap();
+            // mesmo tamanho, conteúdo estragado: só a conferência completa percebe
+            std::fs::write(dir.join(p), vec![0u8; good.len()]).unwrap();
+            FileRec { path: p.into(), crc: crc32fast::hash(good), size: good.len() as u64 }
+        });
+        let state = InstalledPack { tag: "TEOF-1".into(), layout: LAYOUT, entries: entries.into(), files: Vec::new(), sha256: None };
+        assert_eq!(damaged(&dir, &state, true), vec!["versions/TEOF/TEOF.json"], "a config editada continua do jogador");
+        std::fs::write(dir.join("versions/TEOF/TEOF.json"), "").unwrap();
+        assert_eq!(damaged(&dir, &state, false), vec!["versions/TEOF/TEOF.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Só o Windows trava arquivos abertos (job da CI): o mod antigo em uso não pode ficar
+    /// na pasta ao lado do novo.
+    #[cfg(windows)]
+    #[test]
+    fn mod_antigo_em_uso_interrompe_a_instalacao() {
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = pasta("travado");
+        let old = "mods/a-1.jar";
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        std::fs::write(dir.join(old), "a1").unwrap();
+        let entries = vec![FileRec { path: old.into(), crc: crc32fast::hash(b"a1"), size: 2 }];
+        write_state(&dir, &InstalledPack { tag: "TEOF-1".into(), layout: LAYOUT, entries, files: Vec::new(), sha256: None }).unwrap();
+        let path = dir.join("pack.zip");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        z.start_file("mods/a-2.jar", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(b"a2").unwrap();
+        z.finish().unwrap();
+        let net = Net::new(Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+        let info = PackInfo { tag: "TEOF-2".into(), url: String::new(), size: None, sha256: None };
+        let locked = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join(old)).unwrap();
+        let err = extract(&net, &Progress::default(), &path, &dir, &info).unwrap_err();
+        assert!(format!("{err:#}").contains("feche o Minecraft"), "{err:#}");
+        assert_eq!(installed(&dir).unwrap().tag, "TEOF-1");
+        assert!(!dir.join("mods/a-2.jar").exists());
+        drop(locked);
+        extract(&net, &Progress::default(), &path, &dir, &info).unwrap();
+        assert!(!dir.join(old).exists() && dir.join("mods/a-2.jar").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

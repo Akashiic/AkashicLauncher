@@ -151,6 +151,14 @@ function merge(raw: unknown): Settings {
 
 let saveTimer: number | undefined
 let savedFlashTimer: number | undefined
+/** Memória padrão neste PC: 6 GB, ou menos se não sobrarem uns 2 GB para o Windows. */
+let defaultMemoryGb = DEFAULT_SETTINGS.memoryGb
+
+async function fitMemoryToPc() {
+  const ram = await bridge.systemRamGb().catch(() => null)
+  if (ram) defaultMemoryGb = Math.min(DEFAULT_SETTINGS.memoryGb, Math.max(2, ram - 2))
+}
+
 /** O arquivo existe mas não deu para ler: gravar por cima apagaria os perfis. */
 let loadFailed = false
 
@@ -200,7 +208,10 @@ export const useSettings = create<SettingsStore>((set, get) => {
         loadFailed = true
         return null
       })
+      await fitMemoryToPc()
       const settings = merge(raw)
+      // primeira vez: um PC de 4 GB não pode começar com 6 GB para o jogo
+      if (!raw) settings.memoryGb = defaultMemoryGb
       set({ settings, hydrated: true, savedPath: await bridge.settings.path().catch(() => '') })
       if (loadFailed) toast({ kind: 'error', title: 'Não deu para ler suas configurações', body: 'Seus perfis continuam salvos, mas o arquivo está em uso por outro programa. Feche e abra o launcher de novo; até lá nada é gravado.' }, 12000)
       audio.applySettings(settings.audio)
@@ -216,7 +227,7 @@ export const useSettings = create<SettingsStore>((set, get) => {
     reset() {
       // restaurar padrões nunca apaga os perfis nem esquece o modpack instalado
       const { accounts, activeAccountId, modpackVersion } = get().settings
-      commit(structuredClone({ ...DEFAULT_SETTINGS, accounts, activeAccountId, modpackVersion }))
+      commit(structuredClone({ ...DEFAULT_SETTINGS, memoryGb: defaultMemoryGb, accounts, activeAccountId, modpackVersion }))
     },
     addAccount(a) {
       const s = get().settings

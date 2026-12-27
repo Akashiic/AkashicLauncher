@@ -391,6 +391,9 @@ export const useLaunch = create<LaunchStore>((set, get) => {
       if (msg === 'cancelado') return cancelledByUser()
       audio.play('error')
       toast({ kind: 'error', title: 'Não foi possível abrir o jogo', body: msg }, 10000)
+      // a lista de versões pode ter envelhecido (release republicado com a mesma tag): sem isto,
+      // cada novo JOGAR falharia igual até ela vencer
+      void useModpack.getState().check()
       backToReady()
     }
   }

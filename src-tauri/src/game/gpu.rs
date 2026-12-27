@@ -40,6 +40,11 @@ pub fn intel_legacy(name: &str, driver: Option<&str>) -> bool {
     if n.contains("hd graphics 2000") || n.contains("hd graphics 3000") || n.contains("gma") || n.contains("express chipset") {
         return true;
     }
+    // com o número no nome (HD Graphics 4000, UHD 620...) a geração já é conhecida: a HD 4000
+    // também teve drivers 9.17 e tem OpenGL 4
+    if n.contains("uhd graphics") || n.contains("iris") || model_after(&n, "hd graphics").is_some() {
+        return false;
+    }
     driver.is_some_and(|d| d.starts_with("9.17.") || d.starts_with("8."))
 }
 
@@ -112,7 +117,10 @@ pub fn classify(name: &str) -> (&'static str, Option<&'static str>, u32, bool) {
     }
     if has(&n, &["intel"]) {
         if has(&n, &["arc"]) {
-            return ("dedicated", Some("intel"), 75, true);
+            // dedicadas têm modelo A/B ("Arc A770", "Arc Pro B50"); "Arc Graphics" e "Arc 140V"
+            // são as integradas dos Core Ultra
+            let card = n.split_whitespace().any(|w| w.len() >= 3 && w.starts_with(['a', 'b']) && w.as_bytes()[1].is_ascii_digit());
+            return if card { ("dedicated", Some("intel"), 75, true) } else { ("integrated", Some("intel"), 60, true) };
         }
         let (s, gl) = if has(&n, &["iris xe"]) {
             (50, true)
@@ -278,9 +286,17 @@ pub fn apply_preference(java: &std::path::Path, pref: &str) -> Option<&'static s
     }
 }
 
+/// `detect` sem prender as outras tarefas, e sem esperar para sempre por um PowerShell travado.
+pub async fn detect_soon() -> Report {
+    match tokio::time::timeout(std::time::Duration::from_secs(20), tokio::task::spawn_blocking(detect)).await {
+        Ok(Ok(r)) => r,
+        _ => recommend(Vec::new()),
+    }
+}
+
 #[tauri::command]
 pub async fn gpu_info() -> Report {
-    tokio::task::spawn_blocking(detect).await.unwrap_or_else(|_| recommend(Vec::new()))
+    detect_soon().await
 }
 
 #[cfg(test)]
@@ -297,6 +313,10 @@ mod tests {
         assert_eq!(classify("AMD Radeon(TM) R7 Graphics").0, "integrated");
         assert_eq!(classify("AMD Radeon RX 6600M").0, "dedicated");
         assert_eq!(classify("Microsoft Basic Display Adapter").0, "basic");
+        assert_eq!(classify("Intel(R) Arc(TM) A770 Graphics").0, "dedicated");
+        assert_eq!(classify("Intel(R) Arc(TM) B580 Graphics").0, "dedicated");
+        assert_eq!(classify("Intel(R) Arc(TM) Graphics").0, "integrated");
+        assert_eq!(classify("Intel(R) Arc(TM) 140V GPU (16GB)").0, "integrated");
         assert!(!classify("Intel(R) HD Graphics 3000").3, "HD 3000 não tem OpenGL 3.3");
         assert!(classify("Intel(R) HD Graphics 4600").3);
         assert!(classify("NVIDIA GeForce RTX 3060").2 > classify("Intel(R) Iris(R) Xe Graphics").2);
@@ -331,6 +351,9 @@ mod tests {
         assert!(r.reason.contains("placa de vídeo dedicada"));
         // a mesma placa com driver de uma geração nova (Haswell) continua aceita
         assert!(!intel_legacy("Intel(R) HD Graphics", Some("20.19.15.5107")));
+        // a HD 4000 (2012) com o driver 9.17 tem OpenGL 4: não é incompatível
+        assert!(!intel_legacy("Intel(R) HD Graphics 4000", Some("9.17.10.4229")));
+        assert!(intel_legacy("Intel(R) HD Graphics 3000", Some("9.17.10.4459")));
     }
 
     #[test]

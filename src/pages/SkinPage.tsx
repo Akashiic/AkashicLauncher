@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import { Upload, RotateCcw, CloudUpload, Footprints, Pause, Info, CheckCircle2 } from 'lucide-react'
+import { Upload, RotateCcw, Check, Footprints, Pause, Info, CheckCircle2 } from 'lucide-react'
 import { activeAccount, useSettings } from '@/store/settings'
 import { audio } from '@/audio/AudioManager'
 import { toast } from '@/store/toasts'
@@ -10,7 +10,7 @@ import { Button } from '@/components/ui/Button'
 import { Segmented } from '@/components/ui/Segmented'
 import { cn, EASE } from '@/lib/cn'
 
-/** Troca de skin: pré-visualização 3D no formato da 1.7.10, envio de .png e aplicação (simulada). */
+/** Troca de skin: pré-visualização 3D no formato da 1.7.10, escolha do .png e aplicação no perfil. */
 export function SkinPage() {
   const account = useSettings((s) => activeAccount(s.settings))
   const setAccountSkin = useSettings((s) => s.setAccountSkin)
@@ -20,7 +20,6 @@ export function SkinPage() {
   const [size, setSize] = useState<{ width: number; height: number } | null>(null)
   const [walking, setWalking] = useState<'andar' | 'parado'>('andar')
   const [over, setOver] = useState(false)
-  const [applying, setApplying] = useState(false)
   const input = useRef<HTMLInputElement>(null)
 
   const current = pending?.dataUrl ?? saved ?? defaultSkin()
@@ -36,6 +35,9 @@ export function SkinPage() {
     }
   }, [current])
 
+  // a prévia é do perfil em que foi escolhida: trocar de perfil não pode aplicá-la no outro
+  useEffect(() => setPending(null), [account?.id])
+
   const pick = async (file?: File | null) => {
     if (!file) return
     try {
@@ -50,19 +52,15 @@ export function SkinPage() {
 
   const apply = () => {
     if (!pending || !account) return
-    setApplying(true)
-    // envio simulado: conta Microsoft → API da Mojang; perfil offline → servidor de skins do Forbidden
-    window.setTimeout(() => {
-      setAccountSkin(account.id, pending.dataUrl)
-      setPending(null)
-      setApplying(false)
-      audio.play('success')
-      toast({
-        kind: 'success',
-        title: 'Skin aplicada',
-        body: account.type === 'microsoft' ? 'Enviada para a sua conta Microsoft (simulado).' : 'Enviada para o servidor de skins do Forbidden (simulado).',
-      })
-    }, 1400)
+    // ainda não há envio: a skin vale só para o launcher, e o texto diz isso
+    setAccountSkin(account.id, pending.dataUrl)
+    setPending(null)
+    audio.play('success')
+    toast({
+      kind: 'success',
+      title: 'Skin aplicada no launcher',
+      body: account.type === 'microsoft' ? 'No jogo continua valendo a skin da sua conta. Para trocá-la, use minecraft.net.' : 'Por enquanto ela aparece só aqui no launcher, não dentro do jogo.',
+    })
   }
 
   const restore = () => {
@@ -74,7 +72,7 @@ export function SkinPage() {
   return (
     <div className="flex h-full flex-col overflow-y-auto px-7 py-6">
       <h1 className="pr-12 font-display text-[40px] text-fg">Skin</h1>
-      <p className="mt-1 text-sm text-muted">Como você aparece no servidor.</p>
+      <p className="mt-1 text-sm text-muted">Como o seu perfil aparece no launcher. O envio para o jogo ainda não está disponível.</p>
 
       <div className="mt-5 grid min-h-0 flex-1 grid-cols-[minmax(0,260px)_minmax(0,1fr)] gap-5">
         {/* pré-visualização */}
@@ -158,8 +156,8 @@ export function SkinPage() {
           </AnimatePresence>
 
           <div className="mt-auto flex flex-wrap gap-2">
-            <Button variant="primary" icon={<CloudUpload size={15} />} disabled={!pending || applying} onClick={apply} sound={null}>
-              {applying ? 'Aplicando…' : 'Aplicar skin'}
+            <Button variant="primary" icon={<Check size={15} />} disabled={!pending} onClick={apply} sound={null}>
+              Aplicar skin
             </Button>
             {pending && (
               <Button variant="ghost" onClick={() => setPending(null)}>

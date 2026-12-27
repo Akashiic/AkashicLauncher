@@ -154,6 +154,25 @@ fn has_flag(args: &[String], prefix: &str) -> bool {
     args.iter().any(|a| a.starts_with(prefix))
 }
 
+/// Tamanho de memória do Java em bytes: "6G", "512m", "1048576".
+fn heap_size(v: &str) -> Option<u64> {
+    let digits = v.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = match v[digits.len()..].to_ascii_lowercase().as_str() {
+        "" => 1,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        "t" => 1 << 40,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(unit)
+}
+
+/// Valor de -Xms/-Xmx nas flags do jogador (repetida, o Java usa a última).
+fn heap_flag(args: &[String], prefix: &str) -> Option<u64> {
+    args.iter().rev().find_map(|a| a.trim().strip_prefix(prefix)).and_then(heap_size)
+}
+
 /// Linha de comando completa (executável + argumentos).
 pub fn command_line(s: &Spec) -> Vec<String> {
     let sep = if cfg!(windows) { ";" } else { ":" };
@@ -163,14 +182,17 @@ pub fn command_line(s: &Spec) -> Vec<String> {
     // flags de Java 8 que não existem mais (CMS, MaxPermSize...) são ignoradas em
     // vez de impedir o jogo de abrir
     let mut args: Vec<String> = vec!["-XX:+IgnoreUnrecognizedVMOptions".into()];
-    if !has_flag(s.jvm_args, "-Xms") {
+    // memória inicial maior que a máxima: o Java se recusa a abrir
+    let max = heap_flag(s.jvm_args, "-Xmx").unwrap_or(u64::from(s.memory_gb.max(1)) << 30);
+    let bad_start = heap_flag(s.jvm_args, "-Xms").is_some_and(|start| start > max);
+    if !has_flag(s.jvm_args, "-Xms") && max >= 1 << 30 {
         args.push("-Xms1G".into());
     }
     if !has_flag(s.jvm_args, "-Xmx") {
         args.push(format!("-Xmx{}G", s.memory_gb.max(1)));
     }
     // um argumento vazio (espaço sobrando no campo) seria lido como nome da classe
-    args.extend(s.jvm_args.iter().map(|a| a.trim()).filter(|a| !a.is_empty()).map(str::to_string));
+    args.extend(s.jvm_args.iter().map(|a| a.trim()).filter(|a| !a.is_empty() && !(bad_start && a.starts_with("-Xms"))).map(str::to_string));
     // o que o lwjgl3ify pede para o Java 21: classpath, nativos, --add-opens...
     args.extend(s.forge.jvm_args.iter().map(|a| a.replace("${classpath}", &cp).replace("${natives_directory}", &natives)));
     args.push("-Dfml.ignoreInvalidMinecraftCertificates=true".into());
@@ -235,6 +257,45 @@ pub fn redact(cmd: &[String]) -> String {
         prev = a;
     }
     out.join(" ")
+}
+
+/// Token da conta na linha de comando (o que não pode aparecer em log nenhum).
+fn secret_of(cmd: &[String]) -> Option<String> {
+    let i = cmd.iter().position(|a| a == "--accessToken")?;
+    cmd.get(i + 1).filter(|t| t.len() >= 8).cloned()
+}
+
+/// O Minecraft 1.7.10 escreve "(Session ID is token:<token>:<uuid>)" no log ao abrir. Quem
+/// recebe um log com isso entra em servidores com a conta do jogador.
+fn hide_secret(line: String, secret: Option<&str>) -> String {
+    match secret {
+        Some(s) if line.contains(s) => line.replace(s, "••••"),
+        _ => line,
+    }
+}
+
+/// Tira o token dos logs que o próprio jogo gravou nesta sessão (são os que o jogador manda
+/// quando pede ajuda).
+fn scrub_logs(instance: &Path, secret: &str, since: SystemTime) {
+    for e in std::fs::read_dir(instance.join("logs")).into_iter().flatten().flatten() {
+        let path = e.path();
+        let ours = e.metadata().is_ok_and(|m| m.is_file() && m.len() < 256 << 20 && m.modified().is_ok_and(|t| t >= since));
+        if !ours || path.extension().is_none_or(|x| x != "log") {
+            continue;
+        }
+        let Ok(mut raw) = std::fs::read(&path) else { continue };
+        // no lugar, com o mesmo tamanho: o arquivo pode não ser UTF-8
+        let mut found = false;
+        let mut i = 0;
+        while let Some(at) = raw[i..].windows(secret.len()).position(|w| w == secret.as_bytes()) {
+            raw[i + at..i + at + secret.len()].fill(b'*');
+            i += at + secret.len();
+            found = true;
+        }
+        if found {
+            let _ = std::fs::write(&path, raw);
+        }
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -341,6 +402,9 @@ impl XmlLog {
                     Some(end) => self.body.push(rest[..end].to_string()),
                     None => self.cdata = Some(format!("{rest}\n")),
                 }
+            } else if !t.is_empty() && !t.starts_with('<') {
+                // outra saída (stderr, println de um mod) no meio do evento
+                out.push(line.to_string());
             }
             return out;
         }
@@ -402,6 +466,7 @@ pub fn still_running(instance: &Path) -> bool {
 
 /// Inicia o jogo e acompanha até ele fechar (em segundo plano).
 pub async fn spawn<R: Runtime>(app: &AppHandle<R>, cmd: Vec<String>, instance: PathBuf, progress: std::sync::Arc<Progress>, ticker: Ticker, header: Vec<String>) -> Result<()> {
+    let secret = secret_of(&cmd);
     let mut c = tokio::process::Command::new(&cmd[0]);
     c.args(&cmd[1..]).current_dir(&instance).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -435,6 +500,7 @@ pub async fn spawn<R: Runtime>(app: &AppHandle<R>, cmd: Vec<String>, instance: P
     let log_app = app.clone();
     let log_path = instance.join("logs").join("launcher-latest.log");
     let window_app = app.clone();
+    let hidden = secret.clone();
     let logs = tokio::spawn(async move {
         let _ = tokio::fs::create_dir_all(log_path.parent().unwrap()).await;
         let mut file = tokio::fs::File::create(&log_path).await.ok();
@@ -454,7 +520,7 @@ pub async fn spawn<R: Runtime>(app: &AppHandle<R>, cmd: Vec<String>, instance: P
         loop {
             let next = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await;
             match next {
-                Ok(Some(raw)) => for line in xml.feed(&raw) {
+                Ok(Some(raw)) => for line in xml.feed(&raw).into_iter().map(|l| hide_secret(l, hidden.as_deref())) {
                     if let Some(f) = file.as_mut() {
                         let _ = f.write_all(line.as_bytes()).await;
                         let _ = f.write_all(b"\n").await;
@@ -513,6 +579,10 @@ pub async fn spawn<R: Runtime>(app: &AppHandle<R>, cmd: Vec<String>, instance: P
         state.running.store(false, std::sync::atomic::Ordering::Relaxed);
         // as últimas linhas chegam antes do aviso de que fechou (e entram no diagnóstico)
         let _ = tokio::time::timeout(Duration::from_secs(3), logs).await;
+        if let Some(secret) = secret {
+            let dir = instance.clone();
+            let _ = tokio::task::spawn_blocking(move || scrub_logs(&dir, &secret, started_at)).await;
+        }
         let code = status.and_then(|s| s.code());
         // sem código = encerrado pelo sistema (falta de memória, sinal)
         let failed = !stopped && code != Some(0);
@@ -651,6 +721,39 @@ mod tests {
         assert_eq!(cmd[at("--username") + 1], "Teste");
         assert_eq!(cmd[at("--fullscreen") + 1], "true");
         assert!(!cmd.iter().any(|a| a == "-Xmx6G" || a.contains("${")));
+
+        // memória inicial nunca passa da máxima (o Java não abriria)
+        let heap = |flags: &[&str], memory_gb: u32| {
+            let user: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
+            let spec = Spec { java: Path::new("java"), instance: Path::new("i"), mc_root: Path::new("m"), natives: Path::new("n"), vanilla: &vanilla, forge: &forge, account: &account, access_token: None, memory_gb, jvm_args: &user, window: Window::Default };
+            command_line(&spec).into_iter().filter(|a| a.starts_with("-Xm")).collect::<Vec<_>>()
+        };
+        assert_eq!(heap(&[], 4), ["-Xms1G", "-Xmx4G"]);
+        assert_eq!(heap(&["-Xmx768M"], 4), ["-Xmx768M"]);
+        assert_eq!(heap(&["-Xms8G"], 4), ["-Xmx4G"]);
+        assert_eq!(heap(&["-Xms2G"], 4), ["-Xmx4G", "-Xms2G"]);
+    }
+
+    #[test]
+    fn token_que_o_jogo_escreve_nao_fica_nos_logs() {
+        let token = "eyJhbGciOi.segredo.da-conta";
+        let cmd: Vec<String> = ["java", "Main", "--accessToken", token].map(String::from).into();
+        let secret = secret_of(&cmd).unwrap();
+        let line = format!("[Client thread/INFO]: (Session ID is token:{token}:069a79f4)");
+        assert_eq!(hide_secret(line.clone(), Some(&secret)), "[Client thread/INFO]: (Session ID is token:••••:069a79f4)");
+        let dir = std::env::temp_dir().join(format!("forbidden-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let log = dir.join("logs/fml-client-latest.log");
+        let mut raw = b"acento \xe3\n".to_vec();
+        raw.extend_from_slice(format!("{line}\n{line}\nfim").as_bytes());
+        std::fs::write(&log, &raw).unwrap();
+        scrub_logs(&dir, &secret, SystemTime::now() - Duration::from_secs(60));
+        let after = std::fs::read(&log).unwrap();
+        assert_eq!(after.len(), raw.len());
+        assert!(after.starts_with(b"acento \xe3\n") && after.ends_with(b"fim"));
+        assert!(!String::from_utf8_lossy(&after).contains(token));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

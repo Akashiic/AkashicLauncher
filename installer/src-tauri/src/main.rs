@@ -201,6 +201,42 @@ async fn install(app: AppHandle, desktop_shortcut: Option<bool>) -> Result<Strin
         .map_err(|e| e.to_string())?
 }
 
+/// Este instalador desenha a própria tela com o WebView2. Sem ele (Windows 10 enxuto ou
+/// antigo) a janela não abriria e o programa fecharia em silêncio: roda o instalador oficial
+/// embutido com a tela dele, que baixa e instala o WebView2.
+#[cfg(windows)]
+fn install_without_webview() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if PAYLOAD.is_empty() {
+        return Err("Este instalador foi gerado sem o launcher embutido.".into());
+    }
+    let tmp = std::env::temp_dir().join(format!("forbidden-series-{}-setup.exe", launcher_version()));
+    std::fs::write(&tmp, PAYLOAD).map_err(|e| format!("Não deu para preparar a instalação: {e}"))?;
+    let _ = std::fs::create_dir_all(install_dir());
+    // o /D= é o último argumento e vai sem aspas, regra do NSIS
+    let status = std::process::Command::new(&tmp).raw_arg(format!("/D={}", install_dir().display())).status();
+    let _ = std::fs::remove_file(&tmp);
+    let status = status.map_err(|e| format!("Não deu para iniciar a instalação: {e}"))?;
+    if status.success() {
+        let _ = std::fs::write(build_marker(), PAYLOAD_ID);
+    }
+    Ok(())
+}
+
+/// Caixa de aviso do próprio Windows (não depende do WebView2).
+#[cfg(windows)]
+fn message(text: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    }
+    let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (text, caption) = (wide(text), wide(PRODUCT));
+    // SAFETY: textos UTF-16 terminados em zero, vivos durante a chamada; 0x10 = ícone de erro.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10) };
+}
+
 #[cfg(windows)]
 fn run_install(app: &AppHandle, desktop_shortcut: Option<bool>) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
@@ -301,6 +337,15 @@ fn launch(path: Option<String>) -> Result<(), String> {
 fn main() {
     let mode = decide();
     let _ = MODE.set(mode);
+
+    // antes de abrir o launcher também: ele usa o mesmo WebView2
+    #[cfg(windows)]
+    if tauri::webview_version().is_err() {
+        if let Err(e) = install_without_webview() {
+            message(&format!("{e}\n\nO launcher também precisa do Microsoft Edge WebView2:\nhttps://developer.microsoft.com/microsoft-edge/webview2"));
+        }
+        return;
+    }
 
     // em dia: abre o launcher e sai, sem nem criar a janela
     if mode == Mode::Launch {

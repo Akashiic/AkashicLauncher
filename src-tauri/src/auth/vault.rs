@@ -94,9 +94,15 @@ impl Vault {
         std::fs::rename(&tmp, &self.file).with_context(|| format!("salvando {}", self.file.display()))
     }
 
-    pub fn get(&self, uuid: &str) -> Option<Session> {
+    /// `Ok(None)` = não há sessão dessa conta. Erro = não deu para ler o cofre agora.
+    pub fn find(&self, uuid: &str) -> Result<Option<Session>> {
         let _one = lock();
-        self.load().ok()?.accounts.get(&key(uuid)).cloned()
+        Ok(self.load()?.accounts.get(&key(uuid)).cloned())
+    }
+
+    #[cfg(test)]
+    pub fn get(&self, uuid: &str) -> Option<Session> {
+        self.find(uuid).unwrap()
     }
 
     /// Atualiza uma conta que já está no cofre. `false` = o jogador saiu dela enquanto
